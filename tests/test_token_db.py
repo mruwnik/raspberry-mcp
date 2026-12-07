@@ -1,15 +1,18 @@
 """Tests for TokenDB JSON persistence."""
 
+import json
+import stat
 import time
 
 import pytest
 
 from local_mcp.token_db import (
+    Client,
     PendingAuth,
-    PermissiveClient,
     StoredAuthCode,
     StoredToken,
     TokenDB,
+    token_hash,
 )
 
 
@@ -24,7 +27,7 @@ def test_db_creates_file_on_write(temp_dir):
     assert not db_path.exists()
 
     db = TokenDB(db_path)
-    db.set_token("tok", StoredToken("tok", "user", [], time.time() + 3600, "client"))
+    db.set_token("tok", StoredToken("user", [], time.time() + 3600, "client"))
 
     assert db_path.exists()
 
@@ -33,7 +36,7 @@ def test_db_persists_tokens_across_instances(temp_dir):
     db_path = temp_dir / ".token_db.json"
 
     db1 = TokenDB(db_path)
-    db1.set_token("tok", StoredToken("tok", "user", ["read"], time.time() + 3600, "c1"))
+    db1.set_token("tok", StoredToken("user", ["read"], time.time() + 3600, "c1"))
 
     db2 = TokenDB(db_path)
     token = db2.get_token("tok")
@@ -50,7 +53,7 @@ def test_db_persists_clients_across_instances(temp_dir):
     db1 = TokenDB(db_path)
     db1.set_client(
         "client1",
-        PermissiveClient(
+        Client(
             client_id="client1",
             client_secret="secret123",
             redirect_uris=["http://localhost/cb"],
@@ -139,10 +142,10 @@ def test_pop_removes_and_returns(db):
 
 def test_cleanup_removes_expired(db):
     now = time.time()
-    db.set_token("expired", StoredToken("expired", "u", [], now - 100, "c"))
-    db.set_token("valid", StoredToken("valid", "u", [], now + 3600, "c"))
+    db.set_token("expired", StoredToken("u", [], now - 100, "c"))
+    db.set_token("valid", StoredToken("u", [], now + 3600, "c"))
     db.set_refresh_token(
-        "rt_expired", StoredToken("rt_expired", "u", [], now - 100, "c")
+        "rt_expired", StoredToken("u", [], now - 100, "c")
     )
     db.set_auth_code(
         "code_expired",
@@ -174,3 +177,97 @@ def test_db_handles_corrupted_file(temp_dir):
 
     db = TokenDB(db_path)
     assert db.get_token("anything") is None  # Starts fresh
+
+
+def file_mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_tokens_are_stored_hashed(temp_dir):
+    db_path = temp_dir / ".token_db.json"
+    db = TokenDB(db_path)
+    db.set_token("at_secret", StoredToken("user", [], time.time() + 3600, "c"))
+    db.set_refresh_token("rt_secret", StoredToken("user", [], time.time() + 3600, "c"))
+
+    raw = db_path.read_text()
+    assert "at_secret" not in raw
+    assert "rt_secret" not in raw
+    assert TokenDB(db_path).get_token("at_secret").user == "user"
+    assert TokenDB(db_path).get_refresh_token("rt_secret").user == "user"
+
+
+def old_format_db(now):
+    """Shape of the production db before tokens were hashed."""
+    token = {"user": "dan", "scopes": [], "expires_at": now + 3600, "client_id": "dcr-1"}
+    files_token = {**token, "scopes": ["files"], "client_id": "anime-watch-cli"}
+    return {
+        "tokens": {
+            "at_one": {"token": "at_one", **token},
+            "at_two": {"token": "at_two", **files_token},
+        },
+        "auth_codes": {},
+        "refresh_tokens": {"rt_one": {"token": "rt_one", **token}},
+        "pending_auths": {},
+        "clients": {
+            "dcr-1": Client(
+                client_id="dcr-1",
+                client_secret="s",
+                client_id_issued_at=1700000000,
+                redirect_uris=["https://claude.ai/api/mcp/auth_callback"],
+                client_name="Claude",
+                grant_types=["authorization_code", "refresh_token"],
+                response_types=["code"],
+                token_endpoint_auth_method="client_secret_basic",
+            ).model_dump(mode="json"),
+            "anime-watch-cli": Client(
+                client_id="anime-watch-cli",
+                client_secret=None,
+                redirect_uris=["http://localhost/placeholder"],
+                token_endpoint_auth_method="client_secret_basic",
+            ).model_dump(mode="json"),
+        },
+    }
+
+
+def test_load_migrates_plaintext_tokens_in_place(temp_dir):
+    db_path = temp_dir / ".token_db.json"
+    db_path.write_text(json.dumps(old_format_db(time.time())))
+
+    db = TokenDB(db_path)
+
+    raw = db_path.read_text()
+    assert [s for s in ("at_one", "at_two", "rt_one") if s in raw] == []
+    assert db.get_token("at_one").client_id == "dcr-1"
+    assert db.get_token("at_two").scopes == ["files"]
+    assert db.get_refresh_token("rt_one").user == "dan"
+    assert sorted(json.loads(raw)["clients"]) == ["anime-watch-cli", "dcr-1"]
+
+
+def test_migration_is_idempotent(temp_dir):
+    db_path = temp_dir / ".token_db.json"
+    db_path.write_text(json.dumps(old_format_db(time.time())))
+    TokenDB(db_path)
+    migrated = json.loads(db_path.read_text())
+
+    db = TokenDB(db_path)
+
+    assert json.loads(db_path.read_text()) == migrated
+    assert set(migrated["tokens"]) == {token_hash("at_one"), token_hash("at_two")}
+    assert db.get_token("at_one") is not None
+
+
+def test_new_db_file_is_private(temp_dir):
+    db_path = temp_dir / ".token_db.json"
+    TokenDB(db_path).set_token("t", StoredToken("u", [], time.time() + 60, "c"))
+
+    assert file_mode(db_path) == 0o600
+
+
+def test_load_fixes_mode_of_existing_file(temp_dir):
+    db_path = temp_dir / ".token_db.json"
+    db_path.write_text(json.dumps(old_format_db(time.time())))
+    db_path.chmod(0o644)
+
+    TokenDB(db_path)
+
+    assert file_mode(db_path) == 0o600

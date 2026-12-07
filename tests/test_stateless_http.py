@@ -32,7 +32,6 @@ def client_and_token(temp_dir, monkeypatch):
     db.set_token(
         "test-token",
         StoredToken(
-            token="test-token",
             user="tester",
             scopes=["user"],
             expires_at=time.time() + 3600,

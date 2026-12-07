@@ -13,6 +13,7 @@ from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
     RefreshToken,
+    RegistrationError,
 )
 from mcp.server.auth.settings import ClientRegistrationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -24,11 +25,12 @@ from starlette.routing import Route
 
 from local_mcp.settings import HTPASSWD_PATH, SERVER_BASE_URL
 from local_mcp.token_db import (
+    Client,
     PendingAuth,
-    PermissiveClient,
     StoredAuthCode,
     StoredToken,
     TokenDB,
+    redirect_uri_allowed,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,29 @@ logger = logging.getLogger(__name__)
 # (e.g. the Claude.ai connector, held off-box) must not grant media access.
 FILES_CLIENTS = {"anime-watch-cli"}
 FILES_SCOPE = "files"
+
+# First-party public clients that can't store a DCR secret. They send Basic
+# "<id>:" at /token, hence no secret with client_secret_basic.
+PRECONFIGURED_CLIENTS = {
+    client.client_id: client
+    for client in (
+        Client(
+            client_id="anime-watch-cli",
+            client_secret=None,
+            redirect_uris=[
+                AnyUrl("http://localhost:8976/callback"),
+                AnyUrl("http://localhost:18372/callback"),
+            ],
+            token_endpoint_auth_method="client_secret_basic",
+        ),
+        Client(
+            client_id="learn-web",
+            client_secret=None,
+            redirect_uris=[AnyUrl("https://media.ahiru.pl/learn.html")],
+            token_endpoint_auth_method="client_secret_basic",
+        ),
+    )
+}
 
 DAY = 24 * 3600
 
@@ -99,7 +124,8 @@ class HtpasswdAuth(OAuthProvider):
     ) -> tuple[str, str]:
         """Create and store access + refresh tokens. Returns (access_token, refresh_token)."""
         now = time.time()
-        if client_id in FILES_CLIENTS and FILES_SCOPE not in scopes:
+        scopes = [s for s in scopes if s != FILES_SCOPE]
+        if client_id in FILES_CLIENTS:
             scopes = [*scopes, FILES_SCOPE]
         access_token = self._generate_token("at_")
         refresh_token = self._generate_token("rt_")
@@ -107,7 +133,6 @@ class HtpasswdAuth(OAuthProvider):
         self._db.set_token(
             access_token,
             StoredToken(
-                token=access_token,
                 user=user,
                 scopes=scopes,
                 expires_at=now + self.ACCESS_TOKEN_LIFETIME,
@@ -117,7 +142,6 @@ class HtpasswdAuth(OAuthProvider):
         self._db.set_refresh_token(
             refresh_token,
             StoredToken(
-                token=refresh_token,
                 user=user,
                 scopes=scopes,
                 expires_at=now + self.REFRESH_TOKEN_LIFETIME,
@@ -217,21 +241,22 @@ class HtpasswdAuth(OAuthProvider):
 
     # --- OAuth Provider Interface ---
 
-    async def get_client(self, client_id: str) -> PermissiveClient | None:
-        client = self._db.get_client(client_id)
-        if not client:
-            client = PermissiveClient(
-                client_id=client_id,
-                client_secret=None,
-                redirect_uris=[AnyUrl("http://localhost/placeholder")],
-                token_endpoint_auth_method="client_secret_basic",
-            )
-            self._db.set_client(client_id, client)
-        return client
+    async def get_client(self, client_id: str) -> Client | None:
+        return PRECONFIGURED_CLIENTS.get(client_id) or self._db.get_client(client_id)
 
     async def register_client(
         self, client_info: OAuthClientInformationFull
     ) -> OAuthClientInformationFull:
+        bad_uris = [
+            str(uri)
+            for uri in client_info.redirect_uris or []
+            if not redirect_uri_allowed(uri)
+        ]
+        if bad_uris or not client_info.redirect_uris:
+            raise RegistrationError(
+                error="invalid_redirect_uri",
+                error_description=f"redirect_uris not allowed: {bad_uris}",
+            )
         client_id = client_info.client_id or self._generate_token("client_")
         client_secret = client_info.client_secret or self._generate_token("secret_")
         auth_method = "client_secret_basic"
@@ -242,11 +267,10 @@ class HtpasswdAuth(OAuthProvider):
 
         self._db.set_client(
             client_id,
-            PermissiveClient(
+            Client(
                 client_id=client_id,
                 client_secret=client_secret,
-                redirect_uris=client_info.redirect_uris
-                or [AnyUrl("http://localhost/placeholder")],
+                redirect_uris=client_info.redirect_uris,
                 client_name=client_info.client_name,
                 token_endpoint_auth_method=auth_method,
             ),
@@ -305,7 +329,7 @@ class HtpasswdAuth(OAuthProvider):
         if not stored:
             return None
         return AccessToken(
-            token=stored.token,
+            token=token,
             client_id=stored.client_id,
             scopes=stored.scopes,
             expires_at=int(stored.expires_at),
@@ -320,7 +344,7 @@ class HtpasswdAuth(OAuthProvider):
         if not stored:
             return None
         return RefreshToken(
-            token=stored.token,
+            token=token,
             client_id=stored.client_id,
             scopes=stored.scopes,
             expires_at=int(stored.expires_at),

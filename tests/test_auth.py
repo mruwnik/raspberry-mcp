@@ -1,32 +1,63 @@
 """Tests for auth module."""
 
+import base64
+import hashlib
 import time
 
 import pytest
 
-from local_mcp.token_db import PermissiveClient, StoredToken, TokenDB
+from mcp.server.auth.provider import RegistrationError
+from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
+from passlib.apache import HtpasswdFile
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
 
+from local_mcp.token_db import Client, StoredToken, redirect_uri_allowed
 
-# PermissiveClient tests
+CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+DISALLOWED_REDIRECTS = [
+    "https://attacker.example/cb",
+    "http://localhost.evil.com/cb",
+    "http://127.0.0.1.evil.com/cb",
+    "http://127.0.0.1@evil.com/cb",
+    "http://localhost:80@evil.com/cb",
+    "http://evil.com\\@localhost/cb",
+    "http://user@localhost:8976/cb",
+    "https://localhost:8976/cb",
+    "https://claude.ai.evil.com/api/mcp/auth_callback",
+    "http://claude.ai/api/mcp/auth_callback",
+    "https://claude.ai/api/mcp/auth_callback/",
+    "https://claude.ai/api/mcp/auth_callback?x=1",
+    "https://claude.ai/api/mcp/auth_callback#x",
+    "https://claude.ai/api/mcp/other",
+    "cursor://anysphere.cursor-mcp/oauth/callback",
+    "https://media.ahiru.pl/index.html",
+]
+ALLOWED_REDIRECTS = [
+    "http://localhost:8976/callback",
+    "http://localhost/callback",
+    "http://127.0.0.1:3000/auth",
+    "http://localhost:3118/callback?x=1",
+    CLAUDE_CALLBACK,
+    "https://claude.com/api/mcp/auth_callback",
+    "https://media.ahiru.pl/learn.html",
+]
 
 
 @pytest.mark.parametrize(
-    "redirect_uri",
-    [
-        "http://localhost:8080/callback",
-        "https://example.com/oauth/callback",
-        "myapp://callback",
-        "http://127.0.0.1:3000/auth",
-    ],
+    "redirect_uri, expected",
+    [*((u, True) for u in ALLOWED_REDIRECTS), *((u, False) for u in DISALLOWED_REDIRECTS)],
 )
-def test_permissive_client_accepts_any_redirect(redirect_uri):
-    client = PermissiveClient(
-        client_id="test",
-        client_secret=None,
-        redirect_uris=["http://placeholder"],
-    )
-    result = client.validate_redirect_uri(redirect_uri)
-    assert str(result) == redirect_uri
+def test_redirect_uri_allowed(redirect_uri, expected):
+    assert redirect_uri_allowed(redirect_uri) is expected
+
+
+@pytest.mark.parametrize("redirect_uri", DISALLOWED_REDIRECTS)
+def test_client_rejects_disallowed_redirect_even_if_registered(redirect_uri):
+    client = Client.model_construct(client_id="c", redirect_uris=[redirect_uri])
+
+    with pytest.raises(InvalidRedirectUriError):
+        client.validate_redirect_uri(redirect_uri)
 
 
 # HtpasswdAuth tests
@@ -108,7 +139,6 @@ def test_cleanup_expired_removes_old_tokens(auth_instance):
     auth_instance._db.set_token(
         "expired",
         StoredToken(
-            token="expired",
             user="test",
             scopes=[],
             expires_at=time.time() - 3600,  # Expired 1 hour ago
@@ -119,7 +149,6 @@ def test_cleanup_expired_removes_old_tokens(auth_instance):
     auth_instance._db.set_token(
         "valid",
         StoredToken(
-            token="valid",
             user="test",
             scopes=[],
             expires_at=time.time() + 3600,  # Valid for 1 more hour
@@ -135,11 +164,11 @@ def test_cleanup_expired_removes_old_tokens(auth_instance):
 
 async def test_refresh_token_outlives_access_token(auth_instance, monkeypatch):
     now = time.time()
-    access, refresh = auth_instance._create_tokens("test", "client", [])
+    access, refresh = auth_instance._create_tokens("test", "learn-web", [])
     monkeypatch.setattr(
         time, "time", lambda: now + auth_instance.ACCESS_TOKEN_LIFETIME + 1
     )
-    client = await auth_instance.get_client("client")
+    client = await auth_instance.get_client("learn-web")
 
     assert await auth_instance.load_access_token(access) is None
     loaded = await auth_instance.load_refresh_token(client, refresh)
@@ -154,41 +183,45 @@ async def test_refresh_token_outlives_access_token(auth_instance, monkeypatch):
 # Async tests
 
 
-@pytest.mark.asyncio
-async def test_get_client_auto_registers(auth_instance):
-    client = await auth_instance.get_client("new-client-id")
-    assert client is not None
-    assert client.client_id == "new-client-id"
+@pytest.mark.parametrize("client_id", ["anime-watch-cli", "learn-web"])
+async def test_get_client_returns_preconfigured_clients(auth_instance, client_id):
+    client = await auth_instance.get_client(client_id)
+
+    assert client.client_id == client_id
+    assert client.client_secret is None
 
 
-@pytest.mark.asyncio
-async def test_get_client_returns_same_client(auth_instance):
-    client1 = await auth_instance.get_client("test-client")
-    client2 = await auth_instance.get_client("test-client")
-    assert client1 is client2
+async def test_preconfigured_client_wins_over_db_entry(auth_instance):
+    auth_instance._db.set_client(
+        "anime-watch-cli",
+        Client(client_id="anime-watch-cli", client_secret="x", redirect_uris=[CLAUDE_CALLBACK]),
+    )
+
+    client = await auth_instance.get_client("anime-watch-cli")
+
+    assert client.client_secret is None
 
 
-@pytest.mark.asyncio
+async def test_get_client_rejects_unknown_without_persisting(auth_instance, temp_dir):
+    assert await auth_instance.get_client("new-client-id") is None
+    assert not (temp_dir / ".token_db.json").exists()
+
+
 async def test_register_client_generates_id_if_missing(auth_instance):
-    from mcp.shared.auth import OAuthClientInformationFull
-
     client = await auth_instance.register_client(
         OAuthClientInformationFull(redirect_uris=["http://localhost/callback"])
     )
-    assert client.client_id is not None
     assert client.client_id.startswith("client_")
+    assert await auth_instance.get_client(client.client_id) is not None
 
 
-@pytest.mark.asyncio
-async def test_register_client_uses_provided_id(auth_instance):
-    from mcp.shared.auth import OAuthClientInformationFull
+@pytest.mark.parametrize("redirect_uri", DISALLOWED_REDIRECTS[:3])
+async def test_register_client_rejects_disallowed_redirects(auth_instance, temp_dir, redirect_uri):
+    info = OAuthClientInformationFull(redirect_uris=[CLAUDE_CALLBACK, redirect_uri])
 
-    client = await auth_instance.register_client(
-        OAuthClientInformationFull(
-            client_id="my-custom-id", redirect_uris=["http://localhost/callback"]
-        )
-    )
-    assert client.client_id == "my-custom-id"
+    with pytest.raises(RegistrationError):
+        await auth_instance.register_client(info)
+    assert not (temp_dir / ".token_db.json").exists()
 
 
 @pytest.mark.asyncio
@@ -196,7 +229,6 @@ async def test_revoke_token_removes_both_types(auth_instance):
     auth_instance._db.set_token(
         "test-token",
         StoredToken(
-            token="test-token",
             user="test",
             scopes=[],
             expires_at=time.time() + 3600,
@@ -206,7 +238,6 @@ async def test_revoke_token_removes_both_types(auth_instance):
     auth_instance._db.set_refresh_token(
         "test-token",
         StoredToken(
-            token="test-token",
             user="test",
             scopes=[],
             expires_at=time.time() + 3600,
@@ -228,21 +259,25 @@ async def test_load_access_token_returns_none_for_missing(auth_instance):
 
 @pytest.mark.asyncio
 async def test_load_refresh_token_returns_none_for_missing(auth_instance):
-    client = PermissiveClient(
-        client_id="test", client_secret=None, redirect_uris=["http://localhost"]
-    )
+    client = Client(client_id="test", client_secret=None, redirect_uris=["http://localhost"])
     result = await auth_instance.load_refresh_token(client, "nonexistent")
     assert result is None
 
 
 @pytest.mark.parametrize(
-    "client_id, expected",
-    [("anime-watch-cli", ["files"]), ("claude-ai-client", [])],
+    "client_id, requested, expected",
+    [
+        ("anime-watch-cli", [], ["files"]),
+        ("anime-watch-cli", ["files"], ["files"]),
+        ("claude-ai-client", [], []),
+        ("claude-ai-client", ["files"], []),
+        ("claude-ai-client", ["user", "files"], ["user"]),
+    ],
 )
 def test_create_tokens_grants_files_scope_only_to_files_clients(
-    auth_instance, client_id, expected
+    auth_instance, client_id, requested, expected
 ):
-    access, refresh = auth_instance._create_tokens("test", client_id, [])
+    access, refresh = auth_instance._create_tokens("test", client_id, requested)
 
     assert auth_instance._db.get_token(access).scopes == expected
     assert auth_instance._db.get_refresh_token(refresh).scopes == expected
@@ -271,7 +306,6 @@ async def test_files_auth(auth_instance, headers, expected):
         auth_instance._db.set_token(
             token,
             StoredToken(
-                token=token,
                 user="test",
                 scopes=scopes,
                 expires_at=time.time() + ttl,
@@ -390,3 +424,105 @@ async def test_files_auth_logs_only_invalid_presented_tokens(auth_instance, capl
     await auth_instance.handle_files_auth(request)
 
     assert [r.getMessage() for r in caplog.records] == logged
+
+
+# Full HTTP flows through the library's handlers
+
+
+@pytest.fixture
+def http(auth_instance, temp_dir):
+    htpasswd = HtpasswdFile(str(temp_dir / ".htpasswd"), new=True)
+    htpasswd.set_password("testuser", "testpass")
+    htpasswd.save()
+    app = Starlette(routes=auth_instance.get_routes(mcp_path="/mcp"))
+    with TestClient(app, base_url="http://localhost:3000", follow_redirects=False) as tc:
+        yield tc
+
+
+PKCE_VERIFIER = "x" * 43
+PKCE_CHALLENGE = (
+    base64.urlsafe_b64encode(hashlib.sha256(PKCE_VERIFIER.encode()).digest())
+    .decode()
+    .rstrip("=")
+)
+
+
+def authorize_params(client_id, redirect_uri):
+    return {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": PKCE_CHALLENGE,
+        "code_challenge_method": "S256",
+        "state": "st",
+    }
+
+
+@pytest.mark.parametrize("redirect_uri", DISALLOWED_REDIRECTS[:5])
+def test_register_endpoint_rejects_disallowed_redirect(http, temp_dir, redirect_uri):
+    response = http.post("/register", json={"redirect_uris": [redirect_uri]})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+    assert not (temp_dir / ".token_db.json").exists()
+
+
+def test_register_endpoint_accepts_claude_callback(http):
+    response = http.post("/register", json={"redirect_uris": [CLAUDE_CALLBACK]})
+
+    assert response.status_code == 201
+    assert response.json()["client_secret"]
+
+
+def test_authorize_rejects_unknown_client_without_persisting(http, temp_dir):
+    response = http.get("/authorize", params=authorize_params("phish", "http://localhost/cb"))
+
+    assert response.status_code == 400
+    assert not (temp_dir / ".token_db.json").exists()
+
+
+@pytest.mark.parametrize(
+    "client_id, redirect_uri",
+    [
+        ("anime-watch-cli", "https://attacker.example/cb"),
+        ("anime-watch-cli", "http://127.0.0.1@evil.com/callback"),
+        ("learn-web", "https://attacker.example/learn.html"),
+    ],
+)
+def test_authorize_rejects_unregistered_redirect_for_preconfigured_client(
+    http, client_id, redirect_uri
+):
+    response = http.get("/authorize", params=authorize_params(client_id, redirect_uri))
+
+    assert response.status_code == 400
+    assert "location" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    ["http://localhost:8976/callback", "http://localhost:18372/callback"],
+)
+def test_anime_cli_full_flow_gets_files_token(http, auth_instance, redirect_uri):
+    authorized = http.get("/authorize", params=authorize_params("anime-watch-cli", redirect_uri))
+    pending = authorized.headers["location"].split("pending=")[1]
+    login = http.post(
+        "/login", data={"username": "testuser", "password": "testpass", "pending": pending}
+    )
+    location = login.headers["location"]
+    code = location.split("code=")[1].split("&")[0]
+
+    token = http.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": "anime-watch-cli",
+            "code_verifier": PKCE_VERIFIER,
+        },
+        auth=("anime-watch-cli", ""),
+    )
+
+    assert location.startswith(f"{redirect_uri}?code=")
+    assert token.status_code == 200
+    assert auth_instance._db.get_token(token.json()["access_token"]).scopes == ["files"]

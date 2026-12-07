@@ -1,28 +1,64 @@
 """JSON-backed token database for OAuth state persistence."""
 
+import hashlib
 import json
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from mcp.shared.auth import OAuthClientInformationFull
+from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
 from pydantic import AnyUrl
 
+# CLI clients listen on an ephemeral port, so any port and path is fine there.
+LOOPBACK_REDIRECT_HOSTS = {"localhost", "127.0.0.1"}
+ALLOWED_REDIRECT_URIS = {
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://media.ahiru.pl/learn.html",
+}
 
-class PermissiveClient(OAuthClientInformationFull):
-    """Client that accepts any redirect URI (for simple local auth)."""
 
-    def validate_redirect_uri(self, redirect_uri: str) -> AnyUrl:
-        """Accept any redirect URI."""
-        return AnyUrl(redirect_uri)
+def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
+    uri = str(uri)
+    if uri in ALLOWED_REDIRECT_URIS:
+        return True
+    parts = urlsplit(uri)
+    return (
+        parts.scheme == "http"
+        and parts.hostname in LOOPBACK_REDIRECT_HOSTS
+        and "@" not in parts.netloc
+    )
+
+
+class Client(OAuthClientInformationFull):
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        validated = redirect_uri or super().validate_redirect_uri(None)
+        if not redirect_uri_allowed(validated):
+            raise InvalidRedirectUriError(f"Redirect URI '{validated}' not allowed")
+        return validated
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def migrate_tokens(tokens: dict[str, dict]) -> dict[str, dict]:
+    """Rekey plaintext-keyed entries (which carry a "token" field) by hash."""
+    return {
+        (token_hash(key) if "token" in value else key): {
+            k: v for k, v in value.items() if k != "token"
+        }
+        for key, value in tokens.items()
+    }
 
 
 @dataclass
 class StoredToken:
-    """Stored token information."""
+    """Stored token information. Keyed by token_hash, never the token itself."""
 
-    token: str
     user: str
     scopes: list[str]
     expires_at: float
@@ -64,7 +100,7 @@ class TokenDB:
         self._tokens: dict[str, StoredToken] = {}
         self._auth_codes: dict[str, StoredAuthCode] = {}
         self._refresh_tokens: dict[str, StoredToken] = {}
-        self._clients: dict[str, PermissiveClient] = {}
+        self._clients: dict[str, Client] = {}
         self._pending_auths: dict[str, PendingAuth] = {}
         self._load()
 
@@ -73,24 +109,29 @@ class TokenDB:
         if not self._path.exists():
             return
 
+        self._path.chmod(0o600)
         try:
             data = json.loads(self._path.read_text())
-            self._tokens = {
-                k: StoredToken(**v) for k, v in data.get("tokens", {}).items()
-            }
-            self._auth_codes = {
-                k: StoredAuthCode(**v) for k, v in data.get("auth_codes", {}).items()
-            }
-            self._refresh_tokens = {
-                k: StoredToken(**v) for k, v in data.get("refresh_tokens", {}).items()
-            }
-            self._pending_auths = {
-                k: PendingAuth(**v) for k, v in data.get("pending_auths", {}).items()
-            }
-            for client_id, client_data in data.get("clients", {}).items():
-                self._clients[client_id] = PermissiveClient.model_validate(client_data)
-        except (json.JSONDecodeError, TypeError, KeyError):
-            pass  # Start fresh on corruption
+        except json.JSONDecodeError:
+            return  # Start fresh on corruption
+        # Anything else raises: a schema mismatch must not wipe live sessions.
+        tokens = migrate_tokens(data.get("tokens", {}))
+        refresh_tokens = migrate_tokens(data.get("refresh_tokens", {}))
+        self._tokens = {k: StoredToken(**v) for k, v in tokens.items()}
+        self._refresh_tokens = {k: StoredToken(**v) for k, v in refresh_tokens.items()}
+        self._auth_codes = {
+            k: StoredAuthCode(**v) for k, v in data.get("auth_codes", {}).items()
+        }
+        self._pending_auths = {
+            k: PendingAuth(**v) for k, v in data.get("pending_auths", {}).items()
+        }
+        self._clients = {
+            k: Client.model_validate(v) for k, v in data.get("clients", {}).items()
+        }
+        if tokens != data.get("tokens", {}) or refresh_tokens != data.get(
+            "refresh_tokens", {}
+        ):
+            self._save()
 
     def _save(self) -> None:
         """Persist state to JSON file."""
@@ -101,7 +142,12 @@ class TokenDB:
             "pending_auths": {k: asdict(v) for k, v in self._pending_auths.items()},
             "clients": {k: v.model_dump(mode="json") for k, v in self._clients.items()},
         }
-        self._path.write_text(json.dumps(data, indent=2))
+        tmp = self._path.with_name(f"{self._path.name}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data, indent=2))
+        tmp.chmod(0o600)  # O_CREAT's mode is ignored if a stale tmp exists
+        os.replace(tmp, self._path)
 
     def cleanup_expired(self) -> None:
         """Remove expired tokens and codes."""
@@ -120,14 +166,14 @@ class TokenDB:
 
     # Access tokens
     def get_token(self, token: str) -> StoredToken | None:
-        return self._tokens.get(token)
+        return self._tokens.get(token_hash(token))
 
     def set_token(self, token: str, data: StoredToken) -> None:
-        self._tokens[token] = data
+        self._tokens[token_hash(token)] = data
         self._save()
 
     def delete_token(self, token: str) -> None:
-        self._tokens.pop(token, None)
+        self._tokens.pop(token_hash(token), None)
         self._save()
 
     # Auth codes
@@ -145,26 +191,26 @@ class TokenDB:
 
     # Refresh tokens
     def get_refresh_token(self, token: str) -> StoredToken | None:
-        return self._refresh_tokens.get(token)
+        return self._refresh_tokens.get(token_hash(token))
 
     def set_refresh_token(self, token: str, data: StoredToken) -> None:
-        self._refresh_tokens[token] = data
+        self._refresh_tokens[token_hash(token)] = data
         self._save()
 
     def pop_refresh_token(self, token: str) -> StoredToken | None:
-        result = self._refresh_tokens.pop(token, None)
+        result = self._refresh_tokens.pop(token_hash(token), None)
         self._save()
         return result
 
     def delete_refresh_token(self, token: str) -> None:
-        self._refresh_tokens.pop(token, None)
+        self._refresh_tokens.pop(token_hash(token), None)
         self._save()
 
     # Clients
-    def get_client(self, client_id: str) -> PermissiveClient | None:
+    def get_client(self, client_id: str) -> Client | None:
         return self._clients.get(client_id)
 
-    def set_client(self, client_id: str, client: PermissiveClient) -> None:
+    def set_client(self, client_id: str, client: Client) -> None:
         self._clients[client_id] = client
         self._save()
 
