@@ -4,8 +4,10 @@ import html
 import logging
 import secrets
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from string import Template
+from urllib.parse import urlsplit
 
 from fastmcp.server.auth import AccessToken, OAuthProvider
 from mcp.server.auth.provider import (
@@ -118,6 +120,7 @@ class HtpasswdAuth(OAuthProvider):
         super().__init__(
             base_url=SERVER_BASE_URL,
             client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
         )
         self._db = db
         self._issuer = str(self.base_url)
@@ -225,7 +228,7 @@ class HtpasswdAuth(OAuthProvider):
             self.base_url,
             self.service_documentation_url,
             self.client_registration_options,
-            self.revocation_options or RevocationOptions(),
+            self.revocation_options,
         )
         return JSONResponse(
             {
@@ -301,13 +304,38 @@ class HtpasswdAuth(OAuthProvider):
         )
         return HTMLResponse(
             LOGIN_TEMPLATE.substitute(
-                error_html=error_html, pending_field=pending_field
+                error_html=error_html,
+                pending_field=pending_field,
+                client_html=self._client_html(pending_id),
             )
+        )
+
+    def _client_html(self, pending_id: str) -> str:
+        """Who gets access: a self-registered client can borrow any allowed callback."""
+        pending = self._db.get_pending_auth(pending_id) if pending_id else None
+        client = self._find_client(pending.client_id) if pending else None
+        if not pending or not client:
+            return ""
+        if client.client_id in PRECONFIGURED_CLIENTS:
+            origin = "preconfigured"
+        elif client.client_id_issued_at:
+            issued = datetime.fromtimestamp(client.client_id_issued_at, UTC)
+            origin = f"self-registered {issued:%Y-%m-%d}"
+        else:
+            origin = "self-registered, date unknown"
+        name = html.escape(client.client_name or client.client_id or "")
+        host = html.escape(urlsplit(pending.redirect_uri).hostname or "")
+        return (
+            f'<div class="client">Granting access to <b>{name}</b> ({origin}),'
+            f" returning to <b>{host}</b></div>"
         )
 
     # --- OAuth Provider Interface ---
 
     async def get_client(self, client_id: str) -> Client | None:
+        return self._find_client(client_id)
+
+    def _find_client(self, client_id: str) -> Client | None:
         return PRECONFIGURED_CLIENTS.get(client_id) or self._db.get_client(client_id)
 
     async def register_client(
@@ -338,6 +366,7 @@ class HtpasswdAuth(OAuthProvider):
                 client_secret=client_secret,
                 redirect_uris=client_info.redirect_uris,
                 client_name=client_info.client_name,
+                client_id_issued_at=client_info.client_id_issued_at,
                 token_endpoint_auth_method=auth_method,
             ),
         )
@@ -431,8 +460,6 @@ class HtpasswdAuth(OAuthProvider):
         )
         return self._make_oauth_token(access, refresh, token_scopes)
 
-    async def revoke_token(
-        self, token: str, token_type_hint: str | None = None
-    ) -> None:
-        self._db.delete_token(token)
-        self._db.delete_refresh_token(token)
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        self._db.delete_token(token.token)
+        self._db.delete_refresh_token(token.token)

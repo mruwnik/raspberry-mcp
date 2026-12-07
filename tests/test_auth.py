@@ -6,6 +6,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from fastmcp.server.auth import AccessToken
 
 from mcp.server.auth.provider import RegistrationError
 from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
@@ -254,7 +255,9 @@ async def test_revoke_token_removes_both_types(auth_instance):
         ),
     )
 
-    await auth_instance.revoke_token("test-token")
+    await auth_instance.revoke_token(
+        AccessToken(token="test-token", client_id="test", scopes=[])
+    )
 
     assert auth_instance._db.get_token("test-token") is None
     assert auth_instance._db.get_refresh_token("test-token") is None
@@ -625,3 +628,67 @@ def test_authorize_pins_dcr_client_to_registered_redirect(http, registered, pres
     response = http.get("/authorize", params=authorize_params(client_id, presented))
 
     assert response.status_code == expected
+
+
+def anime_cli_tokens(http):
+    redirect_uri = "http://localhost:8976/callback"
+    authorized = http.get("/authorize", params=authorize_params("anime-watch-cli", redirect_uri))
+    pending = authorized.headers["location"].split("pending=")[1]
+    login = http.post(
+        "/login", data={"username": "testuser", "password": "testpass", "pending": pending}
+    )
+    return http.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": query(login.headers["location"])["code"][0],
+            "redirect_uri": redirect_uri,
+            "client_id": "anime-watch-cli",
+            "code_verifier": PKCE_VERIFIER,
+        },
+        auth=("anime-watch-cli", ""),
+    ).json()
+
+
+@pytest.mark.parametrize("kind", ["access_token", "refresh_token"])
+def test_revoke_endpoint_revokes_token(http, auth_instance, kind):
+    tokens = anime_cli_tokens(http)
+
+    response = http.post(
+        "/revoke",
+        data={"token": tokens[kind], "client_id": "anime-watch-cli", "client_secret": ""},
+        auth=("anime-watch-cli", ""),
+    )
+
+    assert response.status_code == 200
+    assert auth_instance._db.get_token(tokens[kind]) is None
+    assert auth_instance._db.get_refresh_token(tokens[kind]) is None
+
+
+def login_page_for(http, client_id, redirect_uri):
+    authorized = http.get("/authorize", params=authorize_params(client_id, redirect_uri))
+    return http.get(authorized.headers["location"]).text
+
+
+def test_login_page_shows_self_registered_client(http, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1765065600.0)  # 2025-12-07 UTC
+    client_id = http.post(
+        "/register",
+        json={"redirect_uris": [CLAUDE_CALLBACK], "client_name": "<b>Totally Claude</b>"},
+    ).json()["client_id"]
+
+    page = login_page_for(http, client_id, CLAUDE_CALLBACK)
+
+    assert "&lt;b&gt;Totally Claude&lt;/b&gt;" in page
+    assert "<b>Totally Claude</b>" not in page
+    assert "self-registered 2025-12-07" in page
+    assert "claude.ai" in page
+
+
+def test_login_page_shows_preconfigured_client(http):
+    page = login_page_for(http, "anime-watch-cli", "http://localhost:8976/callback")
+
+    assert "anime-watch-cli" in page
+    assert "preconfigured" in page
+    assert "localhost" in page
+    assert "self-registered" not in page
