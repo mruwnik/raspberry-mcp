@@ -487,6 +487,9 @@ def test_authorize_rejects_unknown_client_without_persisting(http, temp_dir):
         ("anime-watch-cli", "https://attacker.example/cb"),
         ("anime-watch-cli", "http://127.0.0.1@evil.com/callback"),
         ("learn-web", "https://attacker.example/learn.html"),
+        ("learn-web", "http://localhost:8976/callback"),
+        ("anime-watch-cli", CLAUDE_CALLBACK),
+        ("anime-watch-cli", "http://localhost:9999/callback"),
     ],
 )
 def test_authorize_rejects_unregistered_redirect_for_preconfigured_client(

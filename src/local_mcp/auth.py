@@ -40,12 +40,20 @@ logger = logging.getLogger(__name__)
 FILES_CLIENTS = {"anime-watch-cli"}
 FILES_SCOPE = "files"
 
+class PinnedClient(Client):
+    """Allowlisted and also exactly one of its own registered redirect_uris."""
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        registered = OAuthClientInformationFull.validate_redirect_uri(self, redirect_uri)
+        return super().validate_redirect_uri(registered)
+
+
 # First-party public clients that can't store a DCR secret. They send Basic
 # "<id>:" at /token, hence no secret with client_secret_basic.
 PRECONFIGURED_CLIENTS = {
     client.client_id: client
     for client in (
-        Client(
+        PinnedClient(
             client_id="anime-watch-cli",
             client_secret=None,
             redirect_uris=[
@@ -54,7 +62,7 @@ PRECONFIGURED_CLIENTS = {
             ],
             token_endpoint_auth_method="client_secret_basic",
         ),
-        Client(
+        PinnedClient(
             client_id="learn-web",
             client_secret=None,
             redirect_uris=[AnyUrl("https://media.ahiru.pl/learn.html")],

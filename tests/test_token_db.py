@@ -236,7 +236,9 @@ def test_load_migrates_plaintext_tokens_in_place(temp_dir):
     db = TokenDB(db_path)
 
     raw = db_path.read_text()
-    assert [s for s in ("at_one", "at_two", "rt_one") if s in raw] == []
+    assert "at_one" not in raw
+    assert "at_two" not in raw
+    assert "rt_one" not in raw
     assert db.get_token("at_one").client_id == "dcr-1"
     assert db.get_token("at_two").scopes == ["files"]
     assert db.get_refresh_token("rt_one").user == "dan"
