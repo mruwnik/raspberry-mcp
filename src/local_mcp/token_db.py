@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -20,10 +19,6 @@ ALLOWED_REDIRECT_URIS = {
     "https://claude.com/api/mcp/auth_callback",
     "https://chatgpt.com/connector_platform_oauth_redirect",
 }
-# ChatGPT falls back to a per-connector callback when the auth server lacks
-# RFC 9207 `iss` (we do): https://developers.openai.com/apps-sdk/build/auth
-CHATGPT_CALLBACK_NETLOC = "chatgpt.com"
-CHATGPT_CALLBACK_PATH = re.compile(r"/connector/oauth/[A-Za-z0-9_-]+")
 
 
 def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
@@ -31,22 +26,21 @@ def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
     if uri in ALLOWED_REDIRECT_URIS:
         return True
     parts = urlsplit(uri)
-    if "@" in parts.netloc:
-        return False
-    if parts.scheme == "http" and parts.hostname in LOOPBACK_REDIRECT_HOSTS:
-        return True
     return (
-        parts.scheme == "https"
-        and parts.netloc == CHATGPT_CALLBACK_NETLOC
-        and CHATGPT_CALLBACK_PATH.fullmatch(parts.path) is not None
-        and not parts.query
-        and not parts.fragment
+        parts.scheme == "http"
+        and parts.hostname in LOOPBACK_REDIRECT_HOSTS
+        and "@" not in parts.netloc
     )
 
 
 class Client(OAuthClientInformationFull):
+    """Exactly one of its registered redirect_uris, which must also be allowed.
+
+    The allowlist check also covers clients registered before it existed.
+    """
+
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
-        validated = redirect_uri or super().validate_redirect_uri(None)
+        validated = super().validate_redirect_uri(redirect_uri)
         if not redirect_uri_allowed(validated):
             raise InvalidRedirectUriError(f"Redirect URI '{validated}' not allowed")
         return validated

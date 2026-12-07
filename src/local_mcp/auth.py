@@ -6,7 +6,6 @@ import secrets
 import time
 from pathlib import Path
 from string import Template
-from urllib.parse import urlencode
 
 from fastmcp.server.auth import AccessToken, OAuthProvider
 from mcp.server.auth.provider import (
@@ -14,13 +13,15 @@ from mcp.server.auth.provider import (
     AuthorizationParams,
     RefreshToken,
     RegistrationError,
+    construct_redirect_uri,
 )
-from mcp.server.auth.settings import ClientRegistrationOptions
+from mcp.server.auth.routes import build_metadata, cors_middleware
+from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from passlib.apache import HtpasswdFile
 from pydantic import AnyUrl
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from local_mcp.settings import HTPASSWD_PATH, SERVER_BASE_URL
@@ -34,6 +35,8 @@ from local_mcp.token_db import (
 )
 
 logger = logging.getLogger(__name__)
+
+AS_METADATA_PATH = "/.well-known/oauth-authorization-server"
 
 # Only these clients may stream from the files host; other clients' tokens
 # (e.g. the Claude.ai connector, held off-box) must not grant media access.
@@ -67,7 +70,10 @@ PRECONFIGURED_CLIENTS = {
         PinnedClient(
             client_id="learn-web",
             client_secret=None,
-            redirect_uris=[AnyUrl("https://media.ahiru.pl/learn.html")],
+            redirect_uris=[
+                AnyUrl("https://media.ahiru.pl/learn.html"),
+                AnyUrl("http://localhost:8765/learn.html"),
+            ],
             token_endpoint_auth_method="client_secret_basic",
         ),
     )
@@ -117,6 +123,8 @@ class HtpasswdAuth(OAuthProvider):
             client_registration_options=ClientRegistrationOptions(enabled=True),
         )
         self._db = db
+        self._issuer = str(self.base_url)
+        self._login_url = f"{self._issuer.rstrip('/')}/login"
 
     # --- Helpers ---
 
@@ -174,12 +182,61 @@ class HtpasswdAuth(OAuthProvider):
     # --- Login Routes ---
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
-        routes = super().get_routes(mcp_path)
+        routes = [self._with_rfc9207(route) for route in super().get_routes(mcp_path)]
         routes.append(
             Route("/login", endpoint=self._handle_login, methods=["GET", "POST"])
         )
         routes.append(Route("/files-auth", endpoint=self.handle_files_auth))
         return routes
+
+    def _with_rfc9207(self, route: Route) -> Route:
+        """RFC 9207: put `iss` on every authorization response, and say so.
+
+        Guards clients against mix-up attacks; ChatGPT also requires it for its
+        stable connector callback.
+        """
+        if route.path == "/authorize":
+            return Route(
+                route.path,
+                endpoint=self._iss_on_client_redirects(route.endpoint),
+                methods=route.methods,
+            )
+        if route.path == AS_METADATA_PATH:
+            return Route(
+                route.path,
+                endpoint=cors_middleware(self._handle_metadata, ["GET", "OPTIONS"]),
+                methods=["GET", "OPTIONS"],
+            )
+        return route
+
+    def _iss_on_client_redirects(self, endpoint):
+        async def handle(request: Request) -> Response:
+            response = await endpoint(request)
+            location = response.headers.get("location")
+            # The success path hands off to our login page; only redirects
+            # back to the client (errors) are authorization responses here.
+            if location and not location.startswith(self._login_url):
+                response.headers["location"] = construct_redirect_uri(
+                    location, iss=self._issuer
+                )
+            return response
+
+        return handle
+
+    async def _handle_metadata(self, request: Request) -> Response:
+        metadata = build_metadata(
+            self.base_url,
+            self.service_documentation_url,
+            self.client_registration_options,
+            self.revocation_options or RevocationOptions(),
+        )
+        return JSONResponse(
+            {
+                **metadata.model_dump(mode="json", exclude_none=True),
+                "authorization_response_iss_parameter_supported": True,
+            },
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     async def handle_files_auth(self, request: Request) -> Response:
         """nginx auth_request target for the files host, hit on every range request.
@@ -228,12 +285,14 @@ class HtpasswdAuth(OAuthProvider):
             ),
         )
 
-        params = {"code": code}
-        if pending.state:
-            params["state"] = pending.state
-        sep = "&" if "?" in pending.redirect_uri else "?"
         return RedirectResponse(
-            f"{pending.redirect_uri}{sep}{urlencode(params)}", status_code=302
+            construct_redirect_uri(
+                pending.redirect_uri,
+                code=code,
+                state=pending.state or None,
+                iss=self._issuer,
+            ),
+            status_code=302,
         )
 
     def _login_page(self, pending_id: str, error: str | None = None) -> HTMLResponse:

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -37,16 +38,8 @@ DISALLOWED_REDIRECTS = [
     "https://chatgpt.com/connector_platform_oauth_redirect?x=1",
     "http://chatgpt.com/connector_platform_oauth_redirect",
     "https://chatgpt.com.evil.com/connector_platform_oauth_redirect",
-    "https://evil.com/connector/oauth/abc",
-    "https://chatgpt.com/connector/oauth/",
-    "https://chatgpt.com/connector/oauth/abc/evil",
+    "https://chatgpt.com/connector/oauth/abc123",
     "https://chatgpt.com/connector/oauth/abc?x=1",
-    "https://chatgpt.com/connector/oauth/abc#x",
-    "https://chatgpt.com:8443/connector/oauth/abc",
-    "https://evil@chatgpt.com/connector/oauth/abc",
-    "https://chatgpt.com.evil.com/connector/oauth/abc",
-    "https://chatgpt.com/connector/oauth/../../evil",
-    "https://chatgpt.com/connector/oauthx/abc",
     "https://chatgpt.com/aip/g-abc/oauth/callback",
 ]
 ALLOWED_REDIRECTS = [
@@ -57,8 +50,6 @@ ALLOWED_REDIRECTS = [
     CLAUDE_CALLBACK,
     "https://claude.com/api/mcp/auth_callback",
     "https://chatgpt.com/connector_platform_oauth_redirect",
-    "https://chatgpt.com/connector/oauth/abc123",
-    "https://chatgpt.com/connector/oauth/cb_A-1_z",
 ]
 
 
@@ -465,6 +456,14 @@ PKCE_CHALLENGE = (
 )
 
 
+def query(url):
+    return parse_qs(urlsplit(url).query)
+
+
+def issuer(http):
+    return http.get("/.well-known/oauth-authorization-server").json()["issuer"]
+
+
 def authorize_params(client_id, redirect_uri):
     return {
         "response_type": "code",
@@ -545,6 +544,7 @@ def test_anime_cli_full_flow_gets_files_token(http, auth_instance, redirect_uri)
     )
 
     assert location.startswith(f"{redirect_uri}?code=")
+    assert query(location)["iss"] == [issuer(http)]
     assert token.status_code == 200
     assert auth_instance._db.get_token(token.json()["access_token"]).scopes == ["files"]
 
@@ -553,6 +553,7 @@ def test_anime_cli_full_flow_gets_files_token(http, auth_instance, redirect_uri)
     "client_id, redirect_uri",
     [
         ("learn-web", "https://media.ahiru.pl/learn.html"),
+        ("learn-web", "http://localhost:8765/learn.html"),
         ("anime-watch-cli", "http://localhost:8976/callback"),
     ],
 )
@@ -561,3 +562,56 @@ def test_authorize_accepts_preconfigured_client_own_redirect(http, client_id, re
 
     assert response.status_code == 302
     assert "/login?pending=" in response.headers["location"]
+
+
+def test_metadata_advertises_rfc9207_iss(http):
+    metadata = http.get("/.well-known/oauth-authorization-server").json()
+
+    assert metadata["authorization_response_iss_parameter_supported"] is True
+    assert metadata["issuer"] == "http://localhost:3000/"
+    assert metadata["authorization_endpoint"] == "http://localhost:3000/authorize"
+
+
+@pytest.mark.parametrize(
+    "overrides, error",
+    [({"scope": "bogus"}, "invalid_scope"), ({"response_type": "token"}, "unsupported_response_type")],
+)
+def test_authorize_error_redirect_carries_iss(http, overrides, error):
+    params = {**authorize_params("anime-watch-cli", "http://localhost:8976/callback"), **overrides}
+
+    response = http.get("/authorize", params=params)
+
+    redirected = query(response.headers["location"])
+    assert response.status_code == 302
+    assert (redirected["error"], redirected["state"], redirected["iss"]) == (
+        [error],
+        ["st"],
+        [issuer(http)],
+    )
+
+
+def test_authorize_success_hands_off_to_login_without_iss(http):
+    response = http.get(
+        "/authorize", params=authorize_params("anime-watch-cli", "http://localhost:8976/callback")
+    )
+
+    assert "iss" not in query(response.headers["location"])
+
+
+@pytest.mark.parametrize(
+    "registered, presented, expected",
+    [
+        (CLAUDE_CALLBACK, CLAUDE_CALLBACK, 302),
+        (CLAUDE_CALLBACK, "https://claude.com/api/mcp/auth_callback", 400),
+        (CLAUDE_CALLBACK, "http://localhost:3118/callback", 400),
+        ("http://localhost:3118/callback", "http://localhost:3118/callback", 302),
+        ("http://localhost:3118/callback", "http://localhost:3119/callback", 400),
+        ("https://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com/connector_platform_oauth_redirect", 302),
+    ],
+)
+def test_authorize_pins_dcr_client_to_registered_redirect(http, registered, presented, expected):
+    client_id = http.post("/register", json={"redirect_uris": [registered]}).json()["client_id"]
+
+    response = http.get("/authorize", params=authorize_params(client_id, presented))
+
+    assert response.status_code == expected
