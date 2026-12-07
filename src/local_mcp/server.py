@@ -10,7 +10,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
 from local_mcp.auth import HtpasswdAuth
-from local_mcp.settings import SERVER_PORT, TOKEN_DB_PATH
+from local_mcp.settings import SERVER_HOST, SERVER_PORT, TOKEN_DB_PATH
 from local_mcp.token_db import TokenDB
 from local_mcp.tools import anime_mcp, learn_mcp, music_mcp
 
@@ -61,7 +61,7 @@ def main() -> None:
         middleware=custom_middleware,
         stateless_http=True,
     )
-    uvicorn.run(http_app, host="0.0.0.0", port=SERVER_PORT)
+    uvicorn.run(http_app, host=SERVER_HOST, port=SERVER_PORT)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ load_dotenv()
 # =============================================================================
 # Server
 # =============================================================================
+# nginx proxies from loopback; set 0.0.0.0 only to expose the server directly.
+SERVER_HOST = os.getenv("LOCAL_MCP_HOST", "127.0.0.1")
 SERVER_PORT = int(os.getenv("LOCAL_MCP_PORT", "3001"))
 SERVER_BASE_URL = os.getenv("LOCAL_MCP_BASE_URL", "http://localhost:3001")
 
