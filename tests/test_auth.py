@@ -506,7 +506,9 @@ def test_authorize_rejects_unknown_client_without_persisting(http, temp_dir):
         ("learn-web", "https://attacker.example/learn.html"),
         ("learn-web", "http://localhost:8976/callback"),
         ("anime-watch-cli", CLAUDE_CALLBACK),
-        ("anime-watch-cli", "http://localhost:9999/callback"),
+        ("anime-watch-cli", "http://localhost:8976/other"),
+        ("anime-watch-cli", "http://127.0.0.1:8976/callback"),
+        ("anime-watch-cli", "http://localhost:8976/callback?x=1"),
     ],
 )
 def test_authorize_rejects_unregistered_redirect_for_preconfigured_client(
@@ -555,6 +557,8 @@ def test_anime_cli_full_flow_gets_files_token(http, auth_instance, redirect_uri)
         ("learn-web", "https://media.ahiru.pl/learn.html"),
         ("learn-web", "http://localhost:8765/learn.html"),
         ("anime-watch-cli", "http://localhost:8976/callback"),
+        ("anime-watch-cli", "http://localhost:9999/callback"),
+        ("anime-watch-cli", "http://localhost/callback"),
     ],
 )
 def test_authorize_accepts_preconfigured_client_own_redirect(http, client_id, redirect_uri):
@@ -605,7 +609,13 @@ def test_authorize_success_hands_off_to_login_without_iss(http):
         (CLAUDE_CALLBACK, "https://claude.com/api/mcp/auth_callback", 400),
         (CLAUDE_CALLBACK, "http://localhost:3118/callback", 400),
         ("http://localhost:3118/callback", "http://localhost:3118/callback", 302),
-        ("http://localhost:3118/callback", "http://localhost:3119/callback", 400),
+        ("http://localhost:3118/callback", "http://localhost:3119/callback", 302),
+        ("http://localhost:3118/callback", "http://localhost/callback", 302),
+        ("http://127.0.0.1:3118/callback", "http://127.0.0.1:50000/callback", 302),
+        ("http://localhost:3118/callback", "http://localhost:3118/other", 400),
+        ("http://localhost:3118/callback", "http://127.0.0.1:3118/callback", 400),
+        ("http://localhost:3118/callback", "http://localhost:3118/callback?x=1", 400),
+        ("http://localhost:3118/callback", "http://localhost:3118@evil.com/callback", 400),
         ("https://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com/connector_platform_oauth_redirect", 302),
     ],
 )

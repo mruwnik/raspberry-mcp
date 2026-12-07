@@ -44,13 +44,13 @@ FILES_CLIENTS = {"anime-watch-cli"}
 FILES_SCOPE = "files"
 
 class PinnedClient(Client):
-    """First-party client: exactly one of its own registered redirect_uris.
+    """First-party client: one of its own registered redirect_uris.
 
     These are fixed in code, so they bypass the allowlist meant for DCR clients.
     """
 
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
-        return OAuthClientInformationFull.validate_redirect_uri(self, redirect_uri)
+        return self.registered_redirect_uri(redirect_uri)
 
 
 # First-party public clients that can't store a DCR secret. They send Basic
@@ -61,10 +61,7 @@ PRECONFIGURED_CLIENTS = {
         PinnedClient(
             client_id="anime-watch-cli",
             client_secret=None,
-            redirect_uris=[
-                AnyUrl("http://localhost:8976/callback"),
-                AnyUrl("http://localhost:18372/callback"),
-            ],
+            redirect_uris=[AnyUrl("http://localhost:8976/callback")],
             token_endpoint_auth_method="client_secret_basic",
         ),
         PinnedClient(

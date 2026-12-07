@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
 from pydantic import AnyUrl
@@ -21,11 +21,7 @@ ALLOWED_REDIRECT_URIS = {
 }
 
 
-def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
-    uri = str(uri)
-    if uri in ALLOWED_REDIRECT_URIS:
-        return True
-    parts = urlsplit(uri)
+def is_loopback(parts: SplitResult) -> bool:
     return (
         parts.scheme == "http"
         and parts.hostname in LOOPBACK_REDIRECT_HOSTS
@@ -33,14 +29,37 @@ def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
     )
 
 
+def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
+    return str(uri) in ALLOWED_REDIRECT_URIS or is_loopback(urlsplit(str(uri)))
+
+
+def redirect_uri_matches(registered: str | AnyUrl, presented: str | AnyUrl) -> bool:
+    """Exact match, except loopback ports may differ (RFC 8252 §7.3)."""
+    if str(registered) == str(presented):
+        return True
+    reg, pres = urlsplit(str(registered)), urlsplit(str(presented))
+    return (
+        is_loopback(reg)
+        and is_loopback(pres)
+        and reg._replace(netloc=reg.hostname) == pres._replace(netloc=pres.hostname)
+    )
+
+
 class Client(OAuthClientInformationFull):
-    """Exactly one of its registered redirect_uris, which must also be allowed.
+    """A registered redirect_uri (see redirect_uri_matches), also allowlisted.
 
     The allowlist check also covers clients registered before it existed.
     """
 
+    def registered_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        if redirect_uri is None:
+            return super().validate_redirect_uri(None)
+        if not any(redirect_uri_matches(r, redirect_uri) for r in self.redirect_uris or []):
+            raise InvalidRedirectUriError(f"Redirect URI '{redirect_uri}' not registered")
+        return redirect_uri
+
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
-        validated = super().validate_redirect_uri(redirect_uri)
+        validated = self.registered_redirect_uri(redirect_uri)
         if not redirect_uri_allowed(validated):
             raise InvalidRedirectUriError(f"Redirect URI '{validated}' not allowed")
         return validated
