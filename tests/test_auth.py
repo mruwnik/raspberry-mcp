@@ -32,6 +32,22 @@ DISALLOWED_REDIRECTS = [
     "https://claude.ai/api/mcp/other",
     "cursor://anysphere.cursor-mcp/oauth/callback",
     "https://media.ahiru.pl/index.html",
+    "https://media.ahiru.pl/learn.html",
+    "https://chatgpt.com/connector_platform_oauth_redirect/",
+    "https://chatgpt.com/connector_platform_oauth_redirect?x=1",
+    "http://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com.evil.com/connector_platform_oauth_redirect",
+    "https://evil.com/connector/oauth/abc",
+    "https://chatgpt.com/connector/oauth/",
+    "https://chatgpt.com/connector/oauth/abc/evil",
+    "https://chatgpt.com/connector/oauth/abc?x=1",
+    "https://chatgpt.com/connector/oauth/abc#x",
+    "https://chatgpt.com:8443/connector/oauth/abc",
+    "https://evil@chatgpt.com/connector/oauth/abc",
+    "https://chatgpt.com.evil.com/connector/oauth/abc",
+    "https://chatgpt.com/connector/oauth/../../evil",
+    "https://chatgpt.com/connector/oauthx/abc",
+    "https://chatgpt.com/aip/g-abc/oauth/callback",
 ]
 ALLOWED_REDIRECTS = [
     "http://localhost:8976/callback",
@@ -40,7 +56,9 @@ ALLOWED_REDIRECTS = [
     "http://localhost:3118/callback?x=1",
     CLAUDE_CALLBACK,
     "https://claude.com/api/mcp/auth_callback",
-    "https://media.ahiru.pl/learn.html",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/abc123",
+    "https://chatgpt.com/connector/oauth/cb_A-1_z",
 ]
 
 
@@ -529,3 +547,17 @@ def test_anime_cli_full_flow_gets_files_token(http, auth_instance, redirect_uri)
     assert location.startswith(f"{redirect_uri}?code=")
     assert token.status_code == 200
     assert auth_instance._db.get_token(token.json()["access_token"]).scopes == ["files"]
+
+
+@pytest.mark.parametrize(
+    "client_id, redirect_uri",
+    [
+        ("learn-web", "https://media.ahiru.pl/learn.html"),
+        ("anime-watch-cli", "http://localhost:8976/callback"),
+    ],
+)
+def test_authorize_accepts_preconfigured_client_own_redirect(http, client_id, redirect_uri):
+    response = http.get("/authorize", params=authorize_params(client_id, redirect_uri))
+
+    assert response.status_code == 302
+    assert "/login?pending=" in response.headers["location"]

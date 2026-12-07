@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,8 +18,12 @@ LOOPBACK_REDIRECT_HOSTS = {"localhost", "127.0.0.1"}
 ALLOWED_REDIRECT_URIS = {
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
-    "https://media.ahiru.pl/learn.html",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
 }
+# ChatGPT falls back to a per-connector callback when the auth server lacks
+# RFC 9207 `iss` (we do): https://developers.openai.com/apps-sdk/build/auth
+CHATGPT_CALLBACK_NETLOC = "chatgpt.com"
+CHATGPT_CALLBACK_PATH = re.compile(r"/connector/oauth/[A-Za-z0-9_-]+")
 
 
 def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
@@ -26,10 +31,16 @@ def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
     if uri in ALLOWED_REDIRECT_URIS:
         return True
     parts = urlsplit(uri)
+    if "@" in parts.netloc:
+        return False
+    if parts.scheme == "http" and parts.hostname in LOOPBACK_REDIRECT_HOSTS:
+        return True
     return (
-        parts.scheme == "http"
-        and parts.hostname in LOOPBACK_REDIRECT_HOSTS
-        and "@" not in parts.netloc
+        parts.scheme == "https"
+        and parts.netloc == CHATGPT_CALLBACK_NETLOC
+        and CHATGPT_CALLBACK_PATH.fullmatch(parts.path) is not None
+        and not parts.query
+        and not parts.fragment
     )
 
 
