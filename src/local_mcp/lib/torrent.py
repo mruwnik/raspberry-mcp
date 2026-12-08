@@ -1,12 +1,11 @@
 """Torrent file handling and nyaa.si fetching."""
 
 import logging
-import shutil
 import re
+import time
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import quote_plus
-from urllib.request import urlretrieve
 
 import httpx
 from bs4 import BeautifulSoup
@@ -19,6 +18,9 @@ from local_mcp.settings import (
 logger = logging.getLogger(__name__)
 
 NYAA_BASE_URL = "https://nyaa.si"
+NYAA_DOWNLOAD_URL = re.compile(re.escape(NYAA_BASE_URL) + r"/download/(?P<id>[0-9]+)\.torrent")
+MAX_TORRENT_BYTES = 5 * 1024 * 1024
+DOWNLOAD_DEADLINE = 60  # seconds, for the whole download
 
 # Regex for torrent titles (no .mkv, handles language tags like (JA))
 TORRENT_NAME_REGEX = re.compile(
@@ -119,35 +121,34 @@ def ensure_watch_dir():
     WATCH_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def download(torrent: str, fallback_name: str | None = None) -> Path:
-    """Copy or download a torrent file to the watch directory.
-
-    Args:
-        torrent: Local path or URL to a .torrent file
-        fallback_name: Filename to use if URL doesn't end in .torrent
-
-    Returns:
-        Path to the torrent in the watch directory
+def download(url: str) -> Path:
+    """Download a nyaa.si torrent to the watch directory.
 
     Raises:
-        FileNotFoundError: If local file doesn't exist
+        ValueError: not a nyaa.si download URL, or the response is too big or slow
+        httpx.HTTPError: the request failed
     """
+    match = NYAA_DOWNLOAD_URL.fullmatch(url)
+    if not match:
+        raise ValueError(f"Not a nyaa.si torrent URL: {url!r}")
+
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE
+    data = b""
+    # A redirect would let nyaa.si point us at a LAN host.
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        with client.stream("GET", url) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                data += chunk
+                if len(data) > MAX_TORRENT_BYTES:
+                    raise ValueError(f"Torrent larger than {MAX_TORRENT_BYTES} bytes: {url}")
+                if time.monotonic() > deadline:
+                    raise ValueError(f"Torrent download timed out: {url}")
+
+    # Written in one go so rtorrent never picks up a partial file.
     ensure_watch_dir()
-
-    if torrent.startswith(("http://", "https://")):
-        filename = torrent.split("/")[-1]
-        if not filename.endswith(".torrent") and fallback_name:
-            filename = fallback_name
-        dest = WATCH_DIR / filename
-        urlretrieve(torrent, dest)
-    else:
-        src = Path(torrent)
-        if not src.exists():
-            raise FileNotFoundError(f"Torrent not found: {torrent}")
-        dest = WATCH_DIR / src.name
-        if src != dest:
-            shutil.copy2(src, dest)
-
+    dest = WATCH_DIR / f"{match['id']}.torrent"
+    dest.write_bytes(data)
     return dest
 
 
