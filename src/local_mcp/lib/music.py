@@ -40,10 +40,47 @@ async def mpd_connection() -> AsyncIterator[
         await writer.wait_closed()
 
 
+# What mpd_player_command may send. MPD has no per-client permissions here, so
+# anything else (kill, sticker, rm, save, ...) is one bearer token away.
+PLAYER_COMMANDS = frozenset(
+    {
+        "play", "pause", "stop", "next", "previous", "seekcur",
+        "clear", "add", "shuffle",
+        "setvol", "volume", "random", "repeat", "single", "consume",
+        "status",
+    }
+)  # fmt: skip
+
+
+def _quote(arg: str) -> str:
+    """Quote an argument for the MPD protocol, which is line-terminated."""
+    if "\n" in arg or "\r" in arg:
+        raise ValueError(f"Line break in MPD argument: {arg!r}")
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def format_command(verb: str, *args: str) -> str:
+    return " ".join([verb, *map(_quote, args)])
+
+
+def lsinfo(path: str) -> str:
+    return format_command("lsinfo", *([path] if path else []))
+
+
+def player_line(parts: list[str]) -> str:
+    """Build the protocol line for a caller-supplied player command."""
+    if not parts or parts[0] not in PLAYER_COMMANDS:
+        raise ValueError(f"MPD command not allowed: {parts[:1]}")
+    # MPD would fetch http, gopher, nfs, ... URLs for us.
+    if any("://" in arg for arg in parts[1:]):
+        raise ValueError(f"Only library paths can be played: {parts[1:]}")
+    return format_command(*parts)
+
+
 async def mpd_command(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter, cmd: str
 ) -> list[str]:
-    """Send command and read response lines until OK or ACK."""
+    """Send a format_command line and read response lines until OK or ACK."""
     writer.write(f"{cmd}\n".encode())
     await writer.drain()
 
@@ -90,23 +127,11 @@ def parse_list_response(lines: list[str]) -> list[dict]:
 
 async def player_command(commands: list[list[str]]) -> dict:
     """Execute MPD player commands."""
+    command_lines = [player_line(parts) for parts in commands]
     async with mpd_connection() as (reader, writer):
         result = {}
-        for cmd_parts in commands:
-            cmd = cmd_parts[0]
-            args = cmd_parts[1:] if len(cmd_parts) > 1 else []
-
-            # Build command string
-            if args:
-                # Quote args with spaces
-                quoted_args = [f'"{a}"' if " " in a else a for a in args]
-                cmd_str = f"{cmd} {' '.join(quoted_args)}"
-            else:
-                cmd_str = cmd
-
-            lines = await mpd_command(reader, writer, cmd_str)
-            if lines:
-                result.update(parse_response(lines))
+        for line in command_lines:
+            result.update(parse_response(await mpd_command(reader, writer, line)))
 
         # Always return current status
         status_lines = await mpd_command(reader, writer, "status")
@@ -130,8 +155,7 @@ async def browse_directory(paths: list[str]) -> dict:
     async with mpd_connection() as (reader, writer):
         result = {}
         for path in paths or [""]:
-            cmd = f'lsinfo "{path}"' if path else "lsinfo"
-            lines = await mpd_command(reader, writer, cmd)
+            lines = await mpd_command(reader, writer, lsinfo(path))
             items = parse_list_response(lines)
             ratings = await ratings_map(reader, writer, path)
 
@@ -193,8 +217,7 @@ async def _get_all_files_recursive(
     if _should_skip(path, skip_patterns):
         return []
 
-    cmd = f'lsinfo "{path}"' if path else "lsinfo"
-    lines = await mpd_command(reader, writer, cmd)
+    lines = await mpd_command(reader, writer, lsinfo(path))
     items = parse_list_response(lines)
 
     files = []
@@ -257,11 +280,6 @@ async def get_status() -> dict:
     return await player_command([["status"]])
 
 
-def _quote(arg: str) -> str:
-    """Quote an argument for the MPD protocol."""
-    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
 def sticker_rating_to_stars(value: str) -> int:
     """Convert a 0-10 MPD rating sticker to 0-5 stars."""
     return round(int(value) / 2)
@@ -270,7 +288,7 @@ def sticker_rating_to_stars(value: str) -> int:
 async def song_rating(reader, writer, uri: str):
     """Return a song's rating as 0-5 stars, or None if unrated."""
     try:
-        lines = await mpd_command(reader, writer, f"sticker get song {_quote(uri)} rating")
+        lines = await mpd_command(reader, writer, format_command("sticker", "get", "song", uri, "rating"))
     except MPDError:
         return None
     sticker = parse_response(lines).get("sticker", "")
@@ -282,7 +300,7 @@ async def song_rating(reader, writer, uri: str):
 async def ratings_map(reader, writer, base: str) -> dict:
     """Map uri -> 0-5 stars for every rated song under base, in one MPD call."""
     try:
-        lines = await mpd_command(reader, writer, f"sticker find song {_quote(base)} rating")
+        lines = await mpd_command(reader, writer, format_command("sticker", "find", "song", base, "rating"))
     except MPDError:
         return {}
     ratings: dict = {}
@@ -313,13 +331,15 @@ async def rate(stars: int, uri: str = "") -> dict:
             return {"error": "nothing is playing and no uri given"}
         if stars == 0:
             try:
-                await mpd_command(reader, writer, f"sticker delete song {_quote(uri)} rating")
+                await mpd_command(reader, writer, format_command("sticker", "delete", "song", uri, "rating"))
             except MPDError:
                 pass  # no existing rating sticker to clear
         else:
             value = stars * 2
             await mpd_command(
-                reader, writer, f"sticker set song {_quote(uri)} rating {_quote(str(value))}"
+                reader,
+                writer,
+                format_command("sticker", "set", "song", uri, "rating", str(value)),
             )
         return {
             "uri": uri,

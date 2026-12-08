@@ -4,6 +4,9 @@ import pytest
 
 from local_mcp.lib.music import (
     _should_skip,
+    format_command,
+    lsinfo,
+    player_line,
     parse_list_response,
     parse_response,
 )
@@ -107,3 +110,61 @@ def test_should_skip_matches(path, patterns):
 ])
 def test_should_skip_no_match(path, patterns):
     assert _should_skip(path, patterns) is False
+
+
+# Command building
+
+@pytest.mark.parametrize("parts,expected", [
+    (["status"], "status"),
+    (["lsinfo", "Artist/Album"], 'lsinfo "Artist/Album"'),
+    (["sticker", "get", "song", "a b.mp3", "rating"], 'sticker "get" "song" "a b.mp3" "rating"'),
+    (["add", 'x" rating 2'], r'add "x\" rating 2"'),
+    (["add", "back\\slash"], r'add "back\\slash"'),
+])
+def test_format_command_quotes_every_argument(parts, expected):
+    assert format_command(*parts) == expected
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("", "lsinfo"),
+    ("Artist/My Album", 'lsinfo "Artist/My Album"'),
+])
+def test_lsinfo_lists_the_root_without_an_argument(path, expected):
+    assert lsinfo(path) == expected
+
+
+@pytest.mark.parametrize("arg", ["x\nkill", "x\rkill", "\n"])
+def test_format_command_refuses_line_breaks(arg):
+    with pytest.raises(ValueError):
+        format_command("add", arg)
+
+
+@pytest.mark.parametrize("parts,expected", [
+    (["play"], "play"),
+    (["status"], "status"),
+    (["setvol", "75"], 'setvol "75"'),
+    (["random", "1"], 'random "1"'),
+    (["add", "Artist/Album/01 track.mp3"], 'add "Artist/Album/01 track.mp3"'),
+])
+def test_player_line_builds_allowed_commands(parts, expected):
+    assert player_line(parts) == expected
+
+
+@pytest.mark.parametrize("parts", [
+    [],
+    ["kill"],
+    ["sticker", "set", "song", "a.mp3", "rating", "2"],
+    ["rm", "playlist"],
+    ["save", "playlist"],
+    ["load", "playlist"],
+    ["config"],
+    ["play\nkill"],
+    ["PLAY"],
+    ["add", "http://192.168.0.1/admin"],
+    ["add", "gopher://127.0.0.1:8083/x"],
+    ["add", "file:///etc/passwd"],
+    ["add", "a.mp3\nkill"],
+])
+def test_player_line_refuses_everything_else(parts):
+    with pytest.raises(ValueError):
+        player_line(parts)

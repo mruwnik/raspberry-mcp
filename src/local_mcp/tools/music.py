@@ -12,6 +12,10 @@ async def mpd_player_command(commands: list[list[str]]) -> dict:
     """
     Execute MPD player commands. Commands should be a list of command arrays.
 
+    Allowed: play, pause, stop, next, previous, seekcur, clear, add, shuffle,
+    setvol, volume, random, repeat, single, consume, status. `add` takes
+    library paths only, not URLs.
+
     Examples:
     - Play: [["play"]]
     - Pause: [["pause"]]
@@ -20,7 +24,7 @@ async def mpd_player_command(commands: list[list[str]]) -> dict:
     - Previous track: [["previous"]]
     - Clear playlist: [["clear"]]
     - Add track: [["add", "Artist/Album/track.mp3"]]
-    - Set volume: [["volume", "75"]]
+    - Set volume: [["setvol", "75"]]
     - Set random: [["random", "1"]] (0=off, 1=on)
     - Set repeat: [["repeat", "1"]] (0=off, 1=on)
     - Multiple: [["clear"], ["add", "path.mp3"], ["play"]]
