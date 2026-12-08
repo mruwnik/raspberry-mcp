@@ -504,6 +504,15 @@ def test_register_endpoint_rejects_oversized_metadata(http, temp_dir):
     assert not (temp_dir / ".token_db.json").exists()
 
 
+@pytest.mark.parametrize("body", [b"", b"not json", b"\xff\xfe", b"[]", b'"text"'])
+def test_register_endpoint_rejects_undecodable_body(http, temp_dir, body):
+    response = http.post("/register", content=body)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_client_metadata"
+    assert not (temp_dir / ".token_db.json").exists()
+
+
 def fill_clients(auth_instance, monkeypatch, issued_at):
     """Fill the client table with c0 (oldest), c1, c2; return the db."""
     monkeypatch.setattr(auth_instance, "MAX_CLIENTS", 3)

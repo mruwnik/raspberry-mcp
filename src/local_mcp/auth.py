@@ -1,6 +1,7 @@
 """htpasswd-based OAuth authentication for local-mcp."""
 
 import html
+import json
 import logging
 import secrets
 import time
@@ -54,7 +55,7 @@ def registration_error(description: str) -> JSONResponse:
 
 
 class RegistrationGuard:
-    """Refuses /register bodies the SDK handler should never see.
+    """Refuses /register bodies the SDK handler would store or choke on.
 
     An ASGI app rather than a request handler, because the wrapped route is one.
     """
@@ -69,6 +70,10 @@ class RegistrationGuard:
         body = await Request(scope, receive).body()
         if len(body) > self._max_bytes:
             return await registration_error("Client metadata too large")(scope, receive, send)
+        try:
+            json.loads(body)
+        except ValueError:
+            return await registration_error("Body is not JSON")(scope, receive, send)
 
         replayed = iter([{"type": "http.request", "body": body, "more_body": False}])
 

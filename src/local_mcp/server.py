@@ -1,6 +1,7 @@
 """Local MCP server entry point."""
 
 import base64
+from urllib.parse import quote, unquote
 
 import uvicorn
 from fastmcp import FastMCP
@@ -8,6 +9,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from local_mcp.auth import HtpasswdAuth
 from local_mcp.settings import SERVER_HOST, SERVER_PORT, TOKEN_DB_PATH
@@ -15,17 +17,36 @@ from local_mcp.token_db import TokenDB
 from local_mcp.tools import anime_mcp, learn_mcp, music_mcp
 
 
+def basic_client_id(credentials: str) -> str:
+    """Client id from Basic credentials. Raises ValueError if malformed."""
+    return unquote(base64.b64decode(credentials).decode().split(":")[0])
+
+
 class InjectClientIdMiddleware(BaseHTTPMiddleware):
     """Extract client_id from Basic auth and inject into form body if missing."""
 
     async def dispatch(self, request: Request, call_next):
-        if "/token" in request.url.path and request.method == "POST":
-            auth = request.headers.get("authorization", "")
-            body = (await request.body()).decode()
-            if auth.startswith("Basic ") and "client_id=" not in body:
-                client_id = base64.b64decode(auth[6:]).decode().split(":")[0]
-                new_body = f"client_id={client_id}&{body}".encode()
-                request._body = new_body
+        auth = request.headers.get("authorization", "")
+        if (
+            request.url.path != "/token"
+            or request.method != "POST"
+            or not auth.startswith("Basic ")
+        ):
+            return await call_next(request)
+        body = await request.body()
+        if b"client_id=" in body:
+            return await call_next(request)
+        try:
+            client_id = basic_client_id(auth[6:])
+        except ValueError:
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Malformed Basic authorization header",
+                },
+                status_code=400,
+            )
+        request._body = b"client_id=" + quote(client_id, safe="").encode() + b"&" + body
         return await call_next(request)
 
 
