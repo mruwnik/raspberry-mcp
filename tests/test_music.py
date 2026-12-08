@@ -186,6 +186,7 @@ def test_format_command_refuses_line_breaks(arg):
     (["setvol", "75"], 'setvol "75"'),
     (["random", "1"], 'random "1"'),
     (["add", "Artist/Album/01 track.mp3"], 'add "Artist/Album/01 track.mp3"'),
+    (["load", "Anime picks (top 500)"], 'load "Anime picks (top 500)"'),
 ])
 def test_player_line_builds_allowed_commands(parts, expected):
     assert player_line(parts) == expected
@@ -197,7 +198,7 @@ def test_player_line_builds_allowed_commands(parts, expected):
     ["sticker", "set", "song", "a.mp3", "rating", "2"],
     ["rm", "playlist"],
     ["save", "playlist"],
-    ["load", "playlist"],
+    ["load", "http://192.168.0.1/list.m3u"],
     ["config"],
     ["play\nkill"],
     ["PLAY"],

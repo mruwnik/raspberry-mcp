@@ -44,7 +44,7 @@ async def mpd_connection() -> AsyncIterator[
 PLAYER_COMMANDS = frozenset(
     {
         "play", "pause", "stop", "next", "previous", "seekcur",
-        "clear", "add", "shuffle",
+        "clear", "add", "load", "shuffle",
         "setvol", "volume", "random", "repeat", "single", "consume",
         "status",
     }
