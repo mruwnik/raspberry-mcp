@@ -26,7 +26,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared._httpx_utils import create_mcp_http_client
 
 dotenv.load_dotenv()
 
@@ -467,10 +468,12 @@ async def run_session():
     # Create authenticated client
     headers = {"Authorization": f"Bearer {auth.access_token}"}
 
-    async with streamablehttp_client(MCP_URL, headers=headers) as (
-        read_stream,
-        write_stream,
-        _,
+    async with (
+        create_mcp_http_client(headers=headers) as http_client,
+        streamable_http_client(MCP_URL, http_client=http_client) as (
+            read_stream,
+            write_stream,
+        ),
     ):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()

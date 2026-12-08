@@ -135,7 +135,7 @@ def test_download_gives_up_after_deadline(watch_dir, monkeypatch):
 
 @pytest.mark.parametrize("src", ["/etc/shared-htpasswd", "http://127.0.0.1:8083/x"])
 def test_anime_add_reports_refused_source(watch_dir, src):
-    result = anime_add.fn(torrent_src=src, series="../../../../var/lib/mcp/big", episode=1)
+    result = anime_add(torrent_src=src, series="../../../../var/lib/mcp/big", episode=1)
 
     assert "error" in result
     assert list(watch_dir.parent.rglob("*.torrent")) == []

@@ -217,17 +217,17 @@ async def test_get_client_rejects_unknown_without_persisting(auth_instance, temp
     assert not (temp_dir / ".token_db.json").exists()
 
 
-async def test_register_client_generates_id_if_missing(auth_instance):
+async def test_register_client_stores_client_with_secret(auth_instance):
     client = await auth_instance.register_client(
-        OAuthClientInformationFull(redirect_uris=["http://localhost/callback"])
+        OAuthClientInformationFull(client_id="given", redirect_uris=["http://localhost/callback"])
     )
-    assert client.client_id.startswith("client_")
-    assert await auth_instance.get_client(client.client_id) is not None
+    assert client.client_secret.startswith("secret_")
+    assert (await auth_instance.get_client("given")).client_secret == client.client_secret
 
 
 @pytest.mark.parametrize("redirect_uri", DISALLOWED_REDIRECTS[:3])
 async def test_register_client_rejects_disallowed_redirects(auth_instance, temp_dir, redirect_uri):
-    info = OAuthClientInformationFull(redirect_uris=[CLAUDE_CALLBACK, redirect_uri])
+    info = OAuthClientInformationFull(client_id="x", redirect_uris=[CLAUDE_CALLBACK, redirect_uri])
 
     with pytest.raises(RegistrationError):
         await auth_instance.register_client(info)
@@ -695,6 +695,30 @@ def test_authorize_pins_dcr_client_to_registered_redirect(http, registered, pres
     response = http.get("/authorize", params=authorize_params(client_id, presented))
 
     assert response.status_code == expected
+
+
+def test_secretless_stored_client_can_still_refresh(http, auth_instance):
+    """Clients the server auto-created before DCR was enforced have no secret."""
+    db = auth_instance._db
+    db.set_client(
+        "legacy",
+        Client(
+            client_id="legacy",
+            client_secret=None,
+            redirect_uris=[CLAUDE_CALLBACK],
+            token_endpoint_auth_method="client_secret_basic",
+        ),
+    )
+    db.set_refresh_token("rt_legacy", StoredToken("u", [], time.time() + 3600, "legacy"))
+
+    response = http.post(
+        "/token",
+        data={"grant_type": "refresh_token", "refresh_token": "rt_legacy", "client_id": "legacy"},
+        auth=("legacy", ""),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["refresh_token"]
 
 
 def anime_cli_tokens(http):

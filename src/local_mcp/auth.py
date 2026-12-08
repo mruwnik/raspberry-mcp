@@ -1,7 +1,6 @@
 """htpasswd-based OAuth authentication for local-mcp."""
 
 import html
-import json
 import logging
 import secrets
 import time
@@ -23,6 +22,7 @@ from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOption
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from passlib.apache import HtpasswdFile
 from pydantic import AnyUrl
+from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -55,7 +55,7 @@ def registration_error(description: str) -> JSONResponse:
 
 
 class RegistrationGuard:
-    """Refuses /register bodies the SDK handler would store or choke on.
+    """Refuses oversized /register bodies before the SDK handler stores them.
 
     An ASGI app rather than a request handler, because the wrapped route is one.
     """
@@ -70,10 +70,6 @@ class RegistrationGuard:
         body = await Request(scope, receive).body()
         if len(body) > self._max_bytes:
             return await registration_error("Client metadata too large")(scope, receive, send)
-        try:
-            json.loads(body)
-        except ValueError:
-            return await registration_error("Body is not JSON")(scope, receive, send)
 
         replayed = iter([{"type": "http.request", "body": body, "more_body": False}])
 
@@ -81,6 +77,30 @@ class RegistrationGuard:
             return next(replayed, None) or await receive()
 
         await self._app(scope, replay, send)
+
+
+class IssOnClientRedirects:
+    """Adds RFC 9207 `iss` to the redirects /authorize sends back to a client."""
+
+    def __init__(self, app: ASGIApp, issuer: str, login_url: str):
+        self._app = app
+        self._issuer = issuer
+        self._login_url = login_url
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_iss(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                location = headers.get("location")
+                # The success path hands off to our login page; only redirects
+                # back to the client (errors) are authorization responses here.
+                if location and not location.startswith(self._login_url):
+                    headers["location"] = construct_redirect_uri(
+                        location, iss=self._issuer
+                    )
+            await send(message)
+
+        await self._app(scope, receive, send_with_iss)
 
 
 class PinnedClient(Client):
@@ -94,24 +114,20 @@ class PinnedClient(Client):
 
 
 # First-party public clients that can't store a DCR secret. They send Basic
-# "<id>:" at /token, hence no secret with client_secret_basic.
+# "<id>:" at /token; InjectClientIdMiddleware turns that into a client_id.
 PRECONFIGURED_CLIENTS = {
     client.client_id: client
     for client in (
         PinnedClient(
             client_id="anime-watch-cli",
-            client_secret=None,
             redirect_uris=[AnyUrl("http://localhost:8976/callback")],
-            token_endpoint_auth_method="client_secret_basic",
         ),
         PinnedClient(
             client_id="learn-web",
-            client_secret=None,
             redirect_uris=[
                 AnyUrl("https://media.ahiru.pl/learn.html"),
                 AnyUrl("http://localhost:8765/learn.html"),
             ],
-            token_endpoint_auth_method="client_secret_basic",
         ),
     )
 }
@@ -242,7 +258,7 @@ class HtpasswdAuth(OAuthProvider):
         if route.path == "/authorize":
             return Route(
                 route.path,
-                endpoint=self._iss_on_client_redirects(route.endpoint),
+                endpoint=IssOnClientRedirects(route.endpoint, self._issuer, self._login_url),
                 methods=route.methods,
             )
         if route.path == AS_METADATA_PATH:
@@ -258,20 +274,6 @@ class HtpasswdAuth(OAuthProvider):
                 methods=route.methods,
             )
         return route
-
-    def _iss_on_client_redirects(self, endpoint):
-        async def handle(request: Request) -> Response:
-            response = await endpoint(request)
-            location = response.headers.get("location")
-            # The success path hands off to our login page; only redirects
-            # back to the client (errors) are authorization responses here.
-            if location and not location.startswith(self._login_url):
-                response.headers["location"] = construct_redirect_uri(
-                    location, iss=self._issuer
-                )
-            return response
-
-        return handle
 
     async def _handle_metadata(self, request: Request) -> Response:
         metadata = build_metadata(
@@ -408,7 +410,7 @@ class HtpasswdAuth(OAuthProvider):
                     error="invalid_client_metadata",
                     error_description="Client limit reached; try again later",
                 )
-        client_id = client_info.client_id or self._generate_token("client_")
+        client_id = client_info.client_id
         client_secret = client_info.client_secret or self._generate_token("secret_")
         auth_method = "client_secret_basic"
 

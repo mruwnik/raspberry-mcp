@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
-from pydantic import AnyUrl
+from pydantic import AnyUrl, model_validator
 
 # CLI clients listen on an ephemeral port, so any port and path is fine there.
 LOOPBACK_REDIRECT_HOSTS = {"localhost", "127.0.0.1"}
@@ -50,6 +50,14 @@ class Client(OAuthClientInformationFull):
 
     The allowlist check also covers clients registered before it existed.
     """
+
+    @model_validator(mode="after")
+    def secretless_is_public(self) -> "Client":
+        # The SDK refuses a secret-based method without a stored secret, which
+        # is how first-party and pre-DCR clients were always recorded.
+        if not self.client_secret:
+            self.token_endpoint_auth_method = "none"
+        return self
 
     def registered_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         if redirect_uri is None:

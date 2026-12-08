@@ -126,5 +126,5 @@ def test_invalid_event_rejected_before_writing():
 
 def test_learn_log_tool_returns_items():
     from local_mcp.tools.learn import learn_log
-    result = learn_log.fn(deck="japanese", entries=[{"front": "食べる", "event": "asked"}])
+    result = learn_log(deck="japanese", entries=[{"front": "食べる", "event": "asked"}])
     assert [i["front"] for i in result["items"]] == ["食べる"]
