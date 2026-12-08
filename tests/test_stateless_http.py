@@ -129,3 +129,21 @@ def test_malformed_token_requests_are_client_errors(client_and_token, path, head
     )
 
     assert resp.status_code == status
+
+
+@pytest.mark.parametrize("path", ["/token", "/mcp"])
+def test_cross_origin_preflight_is_answered(client_and_token, path):
+    """learn.html runs on media.ahiru.pl and calls both endpoints from a browser."""
+    tc, _ = client_and_token
+    resp = tc.options(
+        path,
+        headers={
+            "Origin": "https://media.ahiru.pl",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["access-control-allow-origin"] == "*"
+    assert resp.headers["access-control-allow-headers"] == "authorization,content-type"
