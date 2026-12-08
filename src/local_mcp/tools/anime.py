@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from typing import Literal, get_args
 
+import httpx
 from fastmcp import FastMCP
 
 from local_mcp.lib import anime, ratings, torrent
@@ -104,10 +105,10 @@ def anime_add(
     quality: str | None = None,
 ) -> dict:
     """
-    Add a torrent file to the watch directory for download.
+    Add a nyaa.si torrent to the watch directory for download.
 
     Args:
-        torrent_src: Path to a local .torrent file or URL to download
+        torrent_src: https://nyaa.si/download/<id>.torrent, as returned by anime_search
         series: Series name (should match library naming for tracking)
         episode: Episode number
         group: Release group (optional)
@@ -119,10 +120,9 @@ def anime_add(
         - video_path: expected path of the downloaded video
         - series, episode, group, quality: the metadata provided
     """
-    fallback = f"{series.replace(' ', '_')}_{int(episode)}.torrent"
     try:
-        dest = torrent.download(torrent_src, fallback_name=fallback)
-    except FileNotFoundError as e:
+        dest = torrent.download(torrent_src)
+    except (ValueError, httpx.HTTPError) as e:
         return {"error": str(e)}
 
     video_path = torrent.video_path(dest)

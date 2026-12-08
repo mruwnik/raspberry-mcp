@@ -125,3 +125,27 @@ def test_cache_timeout_is_positive():
     from local_mcp import settings
 
     assert settings.CACHE_TIMEOUT > 0
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [({}, "127.0.0.1"), ({"LOCAL_MCP_HOST": "0.0.0.0"}, "0.0.0.0")],
+)
+def test_server_binds_loopback_unless_configured(monkeypatch, env, expected):
+    import sys
+
+    import uvicorn
+
+    monkeypatch.delenv("LOCAL_MCP_HOST", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    for mod in [m for m in sys.modules if m.startswith("local_mcp")]:
+        monkeypatch.delitem(sys.modules, mod)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append(kw))
+
+    from local_mcp import server
+
+    server.main()
+
+    assert calls[0]["host"] == expected

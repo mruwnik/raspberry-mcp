@@ -1,5 +1,6 @@
 """Stateless tools/call over streamable HTTP with a bearer token."""
 
+import base64
 import json
 import sys
 import time
@@ -32,7 +33,6 @@ def client_and_token(temp_dir, monkeypatch):
     db.set_token(
         "test-token",
         StoredToken(
-            token="test-token",
             user="tester",
             scopes=["user"],
             expires_at=time.time() + 3600,
@@ -92,3 +92,58 @@ def test_sessionless_call_without_token_rejected(client_and_token):
               "params": {"name": "anime_library", "arguments": {}}},
     )
     assert resp.status_code in (401, 403)
+
+
+def basic(credentials: bytes) -> dict:
+    return {"Authorization": "Basic " + base64.b64encode(credentials).decode()}
+
+
+TOKEN_FORM = b"grant_type=authorization_code&code=bogus&code_verifier=" + b"x" * 43
+
+
+def test_token_endpoint_takes_client_id_from_basic_auth(client_and_token):
+    tc, _ = client_and_token
+    resp = tc.post(
+        "/token",
+        headers={"Content-Type": "application/x-www-form-urlencoded", **basic(b"anime-watch-cli:")},
+        content=TOKEN_FORM,
+    )
+
+    # Got past client authentication: only the code is wrong.
+    assert resp.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("path,headers,body,status", [
+    ("/token", {"Authorization": "Basic abc"}, TOKEN_FORM, 400),
+    ("/token", basic(b"\xff\xfe:"), TOKEN_FORM, 400),
+    ("/token", basic(b"anime-watch-cli:"), b"\xff\xfe", 400),
+    ("/x/token", {"Authorization": "Basic abc"}, TOKEN_FORM, 404),
+    ("/tokens", {"Authorization": "Basic abc"}, TOKEN_FORM, 404),
+])
+def test_malformed_token_requests_are_client_errors(client_and_token, path, headers, body, status):
+    tc, _ = client_and_token
+    resp = tc.post(
+        path,
+        headers={"Content-Type": "application/x-www-form-urlencoded", **headers},
+        content=body,
+    )
+
+    assert resp.status_code == status
+
+
+@pytest.mark.parametrize("path", ["/token", "/mcp"])
+def test_cross_origin_preflight_is_answered(client_and_token, path):
+    """learn.html runs on media.ahiru.pl and calls both endpoints from a browser."""
+    tc, _ = client_and_token
+    resp = tc.options(
+        path,
+        headers={
+            "Origin": "https://media.ahiru.pl",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["access-control-allow-origin"] == "*"
+    assert resp.headers["access-control-allow-headers"] == "authorization,content-type"

@@ -98,7 +98,7 @@ def test_migrate_does_not_duplicate_existing_local(ratings_env):
 
 def test_anime_rate_tool_writes_entry(ratings_env):
     from local_mcp.tools.anime import anime_rate
-    result = anime_rate.fn(series="Grand Blue S3", rating=5.0, status="finished")
+    result = anime_rate(series="Grand Blue S3", rating=5.0, status="finished")
     assert result.get("series") == "Grand Blue S3"
     from local_mcp.lib import ratings
     assert ratings.latest_ratings()["Grand Blue S3"]["rating"] == 5.0
@@ -106,13 +106,13 @@ def test_anime_rate_tool_writes_entry(ratings_env):
 
 def test_anime_rate_tool_rejects_bad_rating(ratings_env):
     from local_mcp.tools.anime import anime_rate
-    result = anime_rate.fn(series="X", rating=4.7, status="finished")
+    result = anime_rate(series="X", rating=4.7, status="finished")
     assert "error" in result
 
 
 def test_anime_rate_tool_rejects_bad_status(ratings_env):
     from local_mcp.tools.anime import anime_rate
-    result = anime_rate.fn(series="X", rating=4.0, status="paused")
+    result = anime_rate(series="X", rating=4.0, status="paused")
     assert "error" in result
 
 

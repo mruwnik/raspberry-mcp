@@ -5,13 +5,13 @@ description = "Local MCP server with music/MPD control tools"
 authors = [{ name = "Dan" }]
 requires-python = ">=3.10"
 dependencies = [
-    "fastmcp>=2.14.2",
+    "fastmcp>=4.1",
     "python-dotenv",
     "httpx",
     "beautifulsoup4",
     "passlib[bcrypt]",
     "bcrypt<4.1",      # passlib compatibility (4.1 removed __about__)
-    "mcp",             # MCP client for anime-watch
+    "mcp>=2",          # MCP client for anime-watch
 ]
 
 [dependency-groups]

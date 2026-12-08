@@ -11,6 +11,8 @@ load_dotenv()
 # =============================================================================
 # Server
 # =============================================================================
+# nginx proxies from loopback; set 0.0.0.0 only to expose the server directly.
+SERVER_HOST = os.getenv("LOCAL_MCP_HOST", "127.0.0.1")
 SERVER_PORT = int(os.getenv("LOCAL_MCP_PORT", "3001"))
 SERVER_BASE_URL = os.getenv("LOCAL_MCP_BASE_URL", "http://localhost:3001")
 
@@ -28,7 +30,7 @@ TOKEN_DB_PATH = Path(os.getenv("LOCAL_MCP_TOKEN_DB", ".token_db.json"))
 MPD_HOST = os.getenv("MPD_HOST", "localhost")
 MPD_PORT = int(os.getenv("MPD_PORT", "6600"))
 
-# Comma-separated list of regex patterns to skip (audiobooks, etc.)
+# Comma-separated substrings of paths to skip (audiobooks, etc.)
 _skip_env = os.getenv("MPD_SKIP_PATTERNS", "The Dresden Files")
 MPD_SKIP_PATTERNS: list[str] = [p.strip() for p in _skip_env.split(",") if p.strip()]
 

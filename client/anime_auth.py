@@ -10,9 +10,9 @@ Notes on compatibility with src/local_mcp/watch.py (which shares the file):
   {access_token, refresh_token, expires_at, server_url} - watch.py loads it
   via StoredAuth(**data), so any extra key breaks it.
 - We reuse watch.py's fixed CLIENT_ID instead of dynamic registration:
-  the server (src/local_mcp/auth.py) auto-creates a permissive client for
-  unknown ids, while /register would generate a client_secret we could not
-  store anywhere without breaking the shared token file.
+  it is preconfigured server-side (PRECONFIGURED_CLIENTS in
+  src/local_mcp/auth.py) with no secret, while /register would generate a
+  client_secret we could not store without breaking the shared token file.
 """
 
 import argparse
