@@ -176,17 +176,32 @@ class TokenDB:
     def cleanup_expired(self) -> None:
         """Remove expired tokens and codes."""
         now = time.time()
-        self._tokens = {k: v for k, v in self._tokens.items() if v.expires_at > now}
-        self._auth_codes = {
-            k: v for k, v in self._auth_codes.items() if v.expires_at > now
-        }
-        self._refresh_tokens = {
-            k: v for k, v in self._refresh_tokens.items() if v.expires_at > now
-        }
-        self._pending_auths = {
-            k: v for k, v in self._pending_auths.items() if v.expires_at > now
-        }
+        stores = (
+            self._tokens,
+            self._auth_codes,
+            self._refresh_tokens,
+            self._pending_auths,
+        )
+        expired = [
+            (store, key)
+            for store in stores
+            for key, value in store.items()
+            if value.expires_at <= now
+        ]
+        if not expired:
+            return
+        for store, key in expired:
+            del store[key]
         self._save()
+
+    def _pop(self, store: dict[str, Any], key: str) -> Any:
+        """Remove key from store. A miss must not rewrite the file: bearer
+        lookups and revocations run on unauthenticated input."""
+        if key not in store:
+            return None
+        result = store.pop(key)
+        self._save()
+        return result
 
     # Access tokens
     def get_token(self, token: str) -> StoredToken | None:
@@ -197,8 +212,7 @@ class TokenDB:
         self._save()
 
     def delete_token(self, token: str) -> None:
-        self._tokens.pop(token_hash(token), None)
-        self._save()
+        self._pop(self._tokens, token_hash(token))
 
     # Auth codes
     def get_auth_code(self, code: str) -> StoredAuthCode | None:
@@ -209,9 +223,7 @@ class TokenDB:
         self._save()
 
     def pop_auth_code(self, code: str) -> StoredAuthCode | None:
-        result = self._auth_codes.pop(code, None)
-        self._save()
-        return result
+        return self._pop(self._auth_codes, code)
 
     # Refresh tokens
     def get_refresh_token(self, token: str) -> StoredToken | None:
@@ -222,13 +234,10 @@ class TokenDB:
         self._save()
 
     def pop_refresh_token(self, token: str) -> StoredToken | None:
-        result = self._refresh_tokens.pop(token_hash(token), None)
-        self._save()
-        return result
+        return self._pop(self._refresh_tokens, token_hash(token))
 
     def delete_refresh_token(self, token: str) -> None:
-        self._refresh_tokens.pop(token_hash(token), None)
-        self._save()
+        self._pop(self._refresh_tokens, token_hash(token))
 
     # Clients
     def get_client(self, client_id: str) -> Client | None:
@@ -237,6 +246,32 @@ class TokenDB:
     def set_client(self, client_id: str, client: Client) -> None:
         self._clients[client_id] = client
         self._save()
+
+    def client_count(self) -> int:
+        return len(self._clients)
+
+    def evict_unused_client(self, issued_before: float) -> bool:
+        """Forget the oldest client issued before the cutoff that has no token
+        and no login under way."""
+        in_use = {
+            entry.client_id
+            for store in (
+                self._tokens,
+                self._refresh_tokens,
+                self._auth_codes,
+                self._pending_auths,
+            )
+            for entry in store.values()
+        }
+        unused = [
+            (client.client_id_issued_at or 0, client_id)
+            for client_id, client in self._clients.items()
+            if client_id not in in_use
+        ]
+        if not unused or min(unused)[0] >= issued_before:
+            return False
+        self._pop(self._clients, min(unused)[1])
+        return True
 
     # Pending auths
     def get_pending_auth(self, pending_id: str) -> PendingAuth | None:
@@ -247,6 +282,4 @@ class TokenDB:
         self._save()
 
     def pop_pending_auth(self, pending_id: str) -> PendingAuth | None:
-        result = self._pending_auths.pop(pending_id, None)
-        self._save()
-        return result
+        return self._pop(self._pending_auths, pending_id)

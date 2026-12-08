@@ -17,7 +17,7 @@ from mcp.server.auth.provider import (
     RegistrationError,
     construct_redirect_uri,
 )
-from mcp.server.auth.routes import build_metadata, cors_middleware
+from mcp.server.auth.routes import REGISTRATION_PATH, build_metadata, cors_middleware
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from passlib.apache import HtpasswdFile
@@ -25,6 +25,7 @@ from pydantic import AnyUrl
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from local_mcp.settings import HTPASSWD_PATH, SERVER_BASE_URL
 from local_mcp.token_db import (
@@ -44,6 +45,38 @@ AS_METADATA_PATH = "/.well-known/oauth-authorization-server"
 # (e.g. the Claude.ai connector, held off-box) must not grant media access.
 FILES_CLIENTS = {"anime-watch-cli"}
 FILES_SCOPE = "files"
+
+def registration_error(description: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": "invalid_client_metadata", "error_description": description},
+        status_code=400,
+    )
+
+
+class RegistrationGuard:
+    """Refuses /register bodies the SDK handler should never see.
+
+    An ASGI app rather than a request handler, because the wrapped route is one.
+    """
+
+    def __init__(self, app: ASGIApp, max_bytes: int):
+        self._app = app
+        self._max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["method"] != "POST":
+            return await self._app(scope, receive, send)
+        body = await Request(scope, receive).body()
+        if len(body) > self._max_bytes:
+            return await registration_error("Client metadata too large")(scope, receive, send)
+
+        replayed = iter([{"type": "http.request", "body": body, "more_body": False}])
+
+        async def replay() -> Message:
+            return next(replayed, None) or await receive()
+
+        await self._app(scope, replay, send)
+
 
 class PinnedClient(Client):
     """First-party client: one of its own registered redirect_uris.
@@ -115,6 +148,12 @@ class HtpasswdAuth(OAuthProvider):
     REFRESH_TOKEN_LIFETIME = 365 * DAY
     AUTH_CODE_LIFETIME = 600  # 10 minutes
     PENDING_AUTH_LIFETIME = 600  # 10 minutes
+    # /register is unauthenticated and clients never expire, so both the
+    # number of clients and the size of each are capped.
+    MAX_CLIENTS = 50
+    MAX_REGISTRATION_BYTES = 8 * 1024
+    # A new client is not evicted before it has had time to start a login.
+    CLIENT_GRACE = 600
 
     def __init__(self, db: TokenDB):
         super().__init__(
@@ -206,6 +245,12 @@ class HtpasswdAuth(OAuthProvider):
                 route.path,
                 endpoint=cors_middleware(self._handle_metadata, ["GET", "OPTIONS"]),
                 methods=["GET", "OPTIONS"],
+            )
+        if route.path == REGISTRATION_PATH:
+            return Route(
+                route.path,
+                endpoint=RegistrationGuard(route.endpoint, self.MAX_REGISTRATION_BYTES),
+                methods=route.methods,
             )
         return route
 
@@ -351,6 +396,13 @@ class HtpasswdAuth(OAuthProvider):
                 error="invalid_redirect_uri",
                 error_description=f"redirect_uris not allowed: {bad_uris}",
             )
+        self._db.cleanup_expired()
+        while self._db.client_count() >= self.MAX_CLIENTS:
+            if not self._db.evict_unused_client(time.time() - self.CLIENT_GRACE):
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="Client limit reached; try again later",
+                )
         client_id = client_info.client_id or self._generate_token("client_")
         client_secret = client_info.client_secret or self._generate_token("secret_")
         auth_method = "client_secret_basic"

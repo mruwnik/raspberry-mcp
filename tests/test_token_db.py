@@ -273,3 +273,27 @@ def test_load_fixes_mode_of_existing_file(temp_dir):
     TokenDB(db_path)
 
     assert file_mode(db_path) == 0o600
+
+
+@pytest.mark.parametrize("operation", [
+    lambda db: db.cleanup_expired(),
+    lambda db: db.get_token("bogus"),
+    lambda db: db.get_refresh_token("bogus"),
+    lambda db: db.get_client("bogus"),
+    lambda db: db.delete_token("bogus"),
+    lambda db: db.delete_refresh_token("bogus"),
+    lambda db: db.pop_refresh_token("bogus"),
+    lambda db: db.pop_auth_code("bogus"),
+    lambda db: db.pop_pending_auth("bogus"),
+])
+def test_file_is_not_rewritten_when_nothing_changes(temp_dir, operation):
+    db_path = temp_dir / ".token_db.json"
+    db = TokenDB(db_path)
+    db.set_token("valid", StoredToken("u", [], time.time() + 3600, "c"))
+    inode = db_path.stat().st_ino
+
+    operation(db)
+
+    # _save replaces the file, so a write shows up as a new inode.
+    assert db_path.stat().st_ino == inode
+    assert db.get_token("valid") is not None

@@ -14,7 +14,7 @@ from passlib.apache import HtpasswdFile
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from local_mcp.token_db import Client, StoredToken, redirect_uri_allowed
+from local_mcp.token_db import Client, PendingAuth, StoredToken, redirect_uri_allowed
 
 CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
 DISALLOWED_REDIRECTS = [
@@ -492,6 +492,64 @@ def test_register_endpoint_accepts_claude_callback(http):
 
     assert response.status_code == 201
     assert response.json()["client_secret"]
+
+
+def test_register_endpoint_rejects_oversized_metadata(http, temp_dir):
+    response = http.post(
+        "/register", json={"redirect_uris": [CLAUDE_CALLBACK], "client_name": "x" * 900_000}
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_client_metadata"
+    assert not (temp_dir / ".token_db.json").exists()
+
+
+def fill_clients(auth_instance, monkeypatch, issued_at):
+    """Fill the client table with c0 (oldest), c1, c2; return the db."""
+    monkeypatch.setattr(auth_instance, "MAX_CLIENTS", 3)
+    db = auth_instance._db
+    for n in range(3):
+        db.set_client(
+            f"c{n}",
+            Client(
+                client_id=f"c{n}", redirect_uris=[CLAUDE_CALLBACK], client_id_issued_at=issued_at + n
+            ),
+        )
+    return db
+
+
+def test_register_at_client_limit_evicts_oldest_unused_client(http, auth_instance, monkeypatch):
+    db = fill_clients(auth_instance, monkeypatch, issued_at=1_000_000)
+    db.set_refresh_token("rt", StoredToken("u", [], time.time() + 3600, "c0"))
+    db.set_pending_auth("p", PendingAuth("c1", CLAUDE_CALLBACK, [], None, None, time.time() + 60))
+
+    response = http.post("/register", json={"redirect_uris": [CLAUDE_CALLBACK]})
+
+    assert response.status_code == 201
+    assert sorted(db._clients) == sorted(["c0", "c1", response.json()["client_id"]])
+
+
+@pytest.mark.parametrize(
+    "issued_at,token_holders",
+    [
+        # Still within the time a first login may take
+        (time.time() - 30, []),
+        # Old, but every client has a session
+        (1_000_000, ["c0", "c1", "c2"]),
+    ],
+    ids=["fresh", "in use"],
+)
+def test_register_refused_when_no_client_can_be_evicted(
+    http, auth_instance, monkeypatch, issued_at, token_holders
+):
+    db = fill_clients(auth_instance, monkeypatch, int(issued_at))
+    for client_id in token_holders:
+        db.set_refresh_token(f"rt_{client_id}", StoredToken("u", [], time.time() + 3600, client_id))
+
+    response = http.post("/register", json={"redirect_uris": [CLAUDE_CALLBACK]})
+
+    assert response.status_code == 400
+    assert sorted(db._clients) == ["c0", "c1", "c2"]
 
 
 def test_authorize_rejects_unknown_client_without_persisting(http, temp_dir):
