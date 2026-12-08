@@ -50,7 +50,7 @@ All settings are configured via environment variables (or `.env` file):
 |----------|---------|-------------|
 | `MPD_HOST` | `localhost` | MPD server host |
 | `MPD_PORT` | `6600` | MPD server port |
-| `MPD_SKIP_PATTERNS` | `The Dresden Files` | Comma-separated regex patterns to skip |
+| `MPD_SKIP_PATTERNS` | `The Dresden Files` | Comma-separated substrings of paths to skip |
 
 ### Anime
 

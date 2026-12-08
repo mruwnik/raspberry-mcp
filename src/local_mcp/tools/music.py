@@ -82,7 +82,7 @@ async def mpd_play_random_tracks(
         count: Number of tracks to play
         clear_first: Whether to clear playlist first (default: True)
         start_playing: Whether to start playing after adding (default: True)
-        skip: List of regex patterns to skip files matching any pattern
+        skip: Skip files whose path contains any of these strings (literal, case-sensitive)
 
     Returns player status.
     """

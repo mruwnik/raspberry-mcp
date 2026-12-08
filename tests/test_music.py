@@ -2,6 +2,9 @@
 
 import pytest
 
+from contextlib import asynccontextmanager
+
+from local_mcp.lib import music
 from local_mcp.lib.music import (
     _should_skip,
     format_command,
@@ -81,15 +84,15 @@ def test_parse_list_response(lines, expected):
     # Simple string match
     ("Music/The Dresden Files/book.mp3", ["Dresden Files"], True),
     ("Music/Artist/Album/track.mp3", ["Dresden Files"], False),
-    # Regex patterns
-    ("Audiobooks/Book 1/chapter.mp3", [r"^Audiobooks"], True),
-    ("Music/Audiobooks tribute/song.mp3", [r"^Audiobooks"], False),  # Doesn't start with
+    # Patterns are literal text, never regexes (a caller's regex can hang the server)
+    ("Audiobooks/Book 1/chapter.mp3", [r"^Audiobooks"], False),
+    ("Music/a+b (live)/song.mp3", ["a+b (live)"], True),
+    ("Music/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!/song.mp3", ["(a+)+$"], False),
     # Multiple patterns - any match
     ("Music/Dresden/track.mp3", ["Audiobook", "Dresden"], True),
     ("Music/Artist/track.mp3", ["Audiobook", "Dresden"], False),
     # Case sensitivity
-    ("Music/AUDIOBOOKS/track.mp3", ["audiobooks"], False),  # Default is case-sensitive
-    ("Music/AUDIOBOOKS/track.mp3", ["(?i)audiobooks"], True),  # Case-insensitive regex
+    ("Music/AUDIOBOOKS/track.mp3", ["audiobooks"], False),
 ])
 def test_should_skip(path, patterns, expected):
     assert _should_skip(path, patterns) == expected
@@ -106,10 +109,48 @@ def test_should_skip_matches(path, patterns):
 
 @pytest.mark.parametrize("path,patterns", [
     ("Music/Pink Floyd/The Wall/track.mp3", ["Dresden", "Audiobook"]),
-    ("Jazz/Miles Davis/album/track.mp3", [r"^Classical"]),
+    ("Jazz/Miles Davis/album/track.mp3", ["Classical"]),
 ])
 def test_should_skip_no_match(path, patterns):
     assert _should_skip(path, patterns) is False
+
+
+# get_all_files cache
+
+@pytest.fixture
+def walks(monkeypatch):
+    """Fake the library walk; return the list of paths that were walked."""
+    walked = []
+
+    async def walk(reader, writer, path):
+        walked.append(path)
+        return [{"file": f"{path}/keep.mp3"}, {"file": f"{path}/Dresden/skip.mp3"}]
+
+    @asynccontextmanager
+    async def connection():
+        yield None, None
+
+    monkeypatch.setattr(music, "_get_all_files_recursive", walk)
+    monkeypatch.setattr(music, "mpd_connection", connection)
+    monkeypatch.setattr(music, "_cache", {})
+    return walked
+
+
+async def test_get_all_files_walks_once_per_path_whatever_the_skip(walks):
+    unfiltered = await music.get_all_files("A", skip=["nothing"])
+    filtered = await music.get_all_files("A", skip=["Dresden"])
+
+    assert [f["file"] for f in unfiltered] == ["A/keep.mp3", "A/Dresden/skip.mp3"]
+    assert [f["file"] for f in filtered] == ["A/keep.mp3"]
+    assert walks == ["A"]
+
+
+async def test_get_all_files_cache_is_bounded(walks):
+    paths = [str(n) for n in range(music.MAX_CACHED_LISTINGS + 3)]
+    for path in paths:
+        await music.get_all_files(path)
+
+    assert list(music._cache) == paths[3:]
 
 
 # Command building

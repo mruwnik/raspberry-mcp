@@ -2,7 +2,6 @@
 
 import asyncio
 import random
-import re
 import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -198,64 +197,65 @@ async def play_tracks(
     return await player_command(commands)
 
 
-# Cache for recursive file listing
-_cache: dict[tuple, tuple[list[dict], float]] = {}
+# Recursive file listings by path, oldest first. Each one can be the whole
+# library, so only a few are kept.
+MAX_CACHED_LISTINGS = 8
+_cache: dict[str, tuple[list[dict], float]] = {}
 
 
 def _should_skip(path: str, patterns: list[str]) -> bool:
-    """Check if path matches any skip pattern."""
-    return any(re.search(p, path) for p in patterns)
+    """Check if path contains any skip pattern (literal text, not a regex)."""
+    return any(p in path for p in patterns)
 
 
 async def _get_all_files_recursive(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     path: str,
-    skip_patterns: list[str],
 ) -> list[dict]:
     """Recursively get all files under a path."""
-    if _should_skip(path, skip_patterns):
-        return []
-
     lines = await mpd_command(reader, writer, lsinfo(path))
     items = parse_list_response(lines)
 
     files = []
     for item in items:
         if "file" in item:
-            if not _should_skip(item["file"], skip_patterns):
-                files.append(
-                    {
-                        "file": item["file"],
-                        "title": item.get("Title", item["file"].split("/")[-1]),
-                        "duration": item.get("Time", ""),
-                    }
-                )
-        elif "directory" in item:
-            subfiles = await _get_all_files_recursive(
-                reader, writer, item["directory"], skip_patterns
+            files.append(
+                {
+                    "file": item["file"],
+                    "title": item.get("Title", item["file"].split("/")[-1]),
+                    "duration": item.get("Time", ""),
+                }
             )
-            files.extend(subfiles)
+        elif "directory" in item:
+            files.extend(
+                await _get_all_files_recursive(reader, writer, item["directory"])
+            )
 
+    return files
+
+
+async def cached_listing(path: str) -> list[dict]:
+    cached = _cache.get(path)
+    if cached and time.time() - cached[1] < CACHE_TIMEOUT:
+        return cached[0]
+
+    async with mpd_connection() as (reader, writer):
+        files = await _get_all_files_recursive(reader, writer, path)
+
+    _cache.pop(path, None)
+    while len(_cache) >= MAX_CACHED_LISTINGS:
+        del _cache[next(iter(_cache))]
+    _cache[path] = (files, time.time())
     return files
 
 
 async def get_all_files(path: str = "", skip: list[str] | None = None) -> list[dict]:
-    """Get all files under a path (cached)."""
-    # Combine caller's patterns with defaults
+    """Get all files under a path, minus those matching skip or the defaults."""
     patterns = (skip or []) + MPD_SKIP_PATTERNS
-
-    key = (path, tuple(patterns))
-    if key in _cache:
-        cached, ts = _cache[key]
-        if time.time() - ts < CACHE_TIMEOUT:
-            return cached
-
-    async with mpd_connection() as (reader, writer):
-        files = await _get_all_files_recursive(reader, writer, path, patterns)
-
-    _cache[key] = (files, time.time())
-    return files
+    return [
+        f for f in await cached_listing(path) if not _should_skip(f["file"], patterns)
+    ]
 
 
 async def play_random_tracks(
