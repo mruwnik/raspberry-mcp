@@ -196,6 +196,24 @@ def test_sync_returns_items_changed_since_cursor():
     assert learn.sync("ja", "laptop", second["cursor"], [], now=T0)["items"] == []
 
 
+def test_sync_returns_unrounded_state():
+    first = learn.sync("ja", "laptop", 0, [{"item": "a", "event": "recognized", "id": "1", "ts": T0.isoformat()}], now=T0)
+    assert first["items"][0]["stability"] == srs.fold([srs.Event("recognized", T0)]).stability
+
+
+def test_old_deck_name_is_an_alias():
+    learn.log("japanese", [{"item": "a", "event": "good"}], now=T0)
+    assert learn.items("japanese", item="a", now=T0)["item"]["item"] == "a"
+    assert learn.items(now=T0)["decks"] == [{"deck": "ja", "items": 1, "due": 0}]
+
+
+def test_batch_with_several_events_per_item_folds_them_all():
+    item = log({"item": "a", "event": "good", "ts": T0.isoformat()},
+               {"item": "a", "event": "asked", "ts": (T0 + timedelta(days=2)).isoformat()},
+               now=T0 + timedelta(days=3))["items"][0]
+    assert (item["reps"], item["lapses"]) == (1, 1)
+
+
 def test_sync_events_default_to_lens_and_record_device():
     learn.sync("ja", "laptop", 0, [{"item": "a", "event": "seen", "id": "1", "ts": T0.isoformat()}], now=T0)
     assert get("a")["events"][0]["source"] == "lens"
@@ -257,7 +275,10 @@ def test_v1_database_is_migrated_and_replayed(learn_db):
     assert list(learn_db.parent.glob("learn.db.v1-*"))
 
 
-def test_learn_log_tool_returns_items():
-    from local_mcp.tools.learn import learn_log
-    result = learn_log(deck="ja", entries=[{"item": "食べる", "event": "asked"}])
+def test_learn_log_tool_returns_items(learn_db, monkeypatch):
+    from local_mcp.tools import learn as tools
+
+    # Other tests re-import local_mcp, so the tool's learn module may not be ours
+    monkeypatch.setattr(tools.learn, "DB_PATH", learn_db)
+    result = tools.learn_log(deck="ja", entries=[{"item": "食べる", "event": "asked"}])
     assert [i["item"] for i in result["items"]] == ["食べる"]

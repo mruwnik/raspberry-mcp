@@ -30,7 +30,8 @@ YOUNG_LIMIT = 40
 YOUNG_STABILITY = 7.0
 YOUNG_WINDOW = timedelta(days=7)
 ITEM_EVENTS = 20
-V1_DECKS = {"japanese": "ja"}
+# Old deck names, so a conversation still saying "japanese" doesn't start a second deck.
+DECK_ALIASES = {"japanese": "ja"}
 
 View = Literal["due", "recent", "all"]
 
@@ -72,7 +73,7 @@ CREATE TABLE events (
     seq INTEGER NOT NULL
 );
 CREATE INDEX events_item ON events (deck, item, ts_utc);
-CREATE INDEX events_session ON events (source, session);
+CREATE INDEX events_source ON events (source, seq);
 CREATE TABLE counter (seq INTEGER NOT NULL);
 INSERT INTO counter VALUES (0);
 """
@@ -156,6 +157,7 @@ def migrate_v1(conn: sqlite3.Connection) -> None:
     """Rebuild v1 (SM-2) data in the v2 schema, scheduling by replaying its events."""
     conn.execute("DROP INDEX IF EXISTS events_item")
     conn.execute("DROP INDEX IF EXISTS events_session")
+    conn.execute("DROP INDEX IF EXISTS events_source")
     conn.execute("ALTER TABLE items RENAME TO items_v1")
     conn.execute("ALTER TABLE events RENAME TO events_v1")
     create_schema(conn)
@@ -172,18 +174,18 @@ def migrate_v1(conn: sqlite3.Connection) -> None:
             """INSERT INTO items (deck, item, reading, gloss, note, kind, created_day, seq)
                VALUES (?, ?, ?, ?, ?, 'word', ?, ?)""",
             (
-                V1_DECKS.get(row["deck"], row["deck"]), row["front"], row["reading"],
+                DECK_ALIASES.get(row["deck"], row["deck"]), row["front"], row["reading"],
                 row["back"], row["note"], srs.local_day(created), next_seq(conn),
             ),
         )
     for row in conn.execute("SELECT * FROM events_v1 ORDER BY id").fetchall():
         ts = datetime.fromisoformat(row["ts"]).astimezone()
         insert_event(
-            conn, V1_DECKS.get(row["deck"], row["deck"]), row["front"], row["event"], ts,
+            conn, DECK_ALIASES.get(row["deck"], row["deck"]), row["front"], row["event"], ts,
             str(uuid.uuid4()), "chat", None, row["session"], ts,
         )
     for row in conn.execute("SELECT deck, front FROM items_v1 WHERE retired").fetchall():
-        deck = V1_DECKS.get(row["deck"], row["deck"])
+        deck = DECK_ALIASES.get(row["deck"], row["deck"])
         insert_event(conn, deck, row["front"], "retire", now, str(uuid.uuid4()), "chat", None, 0, now)
     for row in conn.execute("SELECT deck, item FROM items").fetchall():
         refold(conn, row["deck"], row["item"])
@@ -299,8 +301,8 @@ def merged_fields(row: sqlite3.Row | None, entry: Entry, automatic: bool) -> dic
 
 
 def apply(conn, deck: str, entry: Entry, source: str, device: str | None, now: datetime,
-          session: int) -> str:
-    """Apply one entry; returns the item id. Raises Rejected."""
+          session: int) -> tuple[str, bool]:
+    """Apply one entry; returns the item id and whether it needs a refold. Raises Rejected."""
     item = entry.get("item")
     if not item or not isinstance(item, str):
         raise Rejected("entry needs an item")
@@ -331,16 +333,15 @@ def apply(conn, deck: str, entry: Entry, source: str, device: str | None, now: d
             "WHERE deck = ? AND item = ?",
             [*fields.values(), next_seq(conn), deck, item],
         )
-    if event and insert_event(
+    inserted = bool(event) and insert_event(
         conn, deck, item, event, ts, entry.get("id") or str(uuid.uuid4()),
         source, device, session, now,
-    ):
-        refold(conn, deck, item)
-    return item
+    )
+    return item, inserted
 
 
 def apply_all(conn, deck, entries, source, device, now, require_id=False):
-    applied, rejected = [], []
+    applied, rejected, stale = [], [], set()
     for entry in entries:
         entry_source = entry.get("source", source) if require_id else source
         try:
@@ -349,11 +350,16 @@ def apply_all(conn, deck, entries, source, device, now, require_id=False):
             if not isinstance(entry_source, str):
                 raise Rejected("source must be a string")
             session = session_for(conn, entry_source, now)
-            applied.append(apply(conn, deck, entry, entry_source, device, now, session))
+            item, inserted = apply(conn, deck, entry, entry_source, device, now, session)
+            applied.append(item)
+            if inserted:
+                stale.add(item)
         except Rejected as e:
             ids = {"id": entry["id"]} if isinstance(entry, dict) and entry.get("id") else {}
             item = {"item": entry.get("item")} if isinstance(entry, dict) else {}
             rejected.append({**ids, **item, **e.details})
+    for item in stale:
+        refold(conn, deck, item)
     return applied, rejected
 
 
@@ -361,6 +367,7 @@ def log(deck: str, entries: list[Entry], source: str = "chat", device: str | Non
         now: datetime | None = None) -> dict:
     """Record events and set fields, creating unknown items."""
     now = now or server_now()
+    deck = DECK_ALIASES.get(deck, deck)
     with write_transaction() as conn:
         applied, rejected = apply_all(conn, deck, entries, source, device, now)
         items = [to_dict(fetch(conn, deck, i), now) for i in dict.fromkeys(applied)]
@@ -371,6 +378,7 @@ def sync(deck: str, device: str | None, cursor: int, events: list[dict],
          now: datetime | None = None) -> dict:
     """Apply a client's queued events; return every item in the deck changed since `cursor`."""
     now = now or server_now()
+    deck = DECK_ALIASES.get(deck, deck)
     with write_transaction() as conn:
         _, rejected = apply_all(conn, deck, events, "lens", device, now, require_id=True)
         rows = conn.execute(
@@ -378,7 +386,7 @@ def sync(deck: str, device: str | None, cursor: int, events: list[dict],
         ).fetchall()
         new_cursor = conn.execute("SELECT seq FROM counter").fetchone()[0]
         return {
-            "items": [{**to_dict(r, now), "seq": r["seq"]} for r in rows],
+            "items": [{**to_dict(r, now, precise=True), "seq": r["seq"]} for r in rows],
             "cursor": new_cursor,
             "rejected": rejected,
             "config": config(conn, deck, now),
@@ -415,10 +423,11 @@ def state_of(row: sqlite3.Row) -> srs.State:
     )
 
 
-def to_dict(row: sqlite3.Row, now: datetime) -> dict:
+def to_dict(row: sqlite3.Row, now: datetime, precise: bool = False) -> dict:
+    """Rounded for chat context; precise for clients that adopt the state as their own."""
     state = state_of(row)
     r = srs.retrievability(state, now)
-    rounded = lambda v: None if v is None else round(v, 2)  # noqa: E731
+    rounded = lambda v: v if v is None or precise else round(v, 2)  # noqa: E731
     return {
         "item": row["item"],
         "kind": row["kind"],
@@ -443,6 +452,7 @@ def to_dict(row: sqlite3.Row, now: datetime) -> dict:
 def items(deck: str | None = None, view: View = "due", item: str | None = None,
           limit: int = 20, source: str = "chat", now: datetime | None = None) -> dict:
     now = now or server_now()
+    deck = deck and DECK_ALIASES.get(deck, deck)
     with connect() as conn:
         if deck is None:
             return {"decks": deck_list(conn, now)}

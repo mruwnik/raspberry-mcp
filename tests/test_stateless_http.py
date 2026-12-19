@@ -40,6 +40,10 @@ def client_and_token(temp_dir, monkeypatch):
             client_id="test",
         ),
     )
+    db.set_token(
+        "files-token",
+        StoredToken(user="tester", scopes=["files"], expires_at=time.time() + 3600, client_id="anime-watch-cli"),
+    )
 
     # Rebuild the server stack against the patched environment
     _purge_local_mcp_modules()
@@ -183,3 +187,16 @@ def test_learn_sync_rejects_malformed_bodies(client_and_token, body):
     resp = tc.post("/learn/sync", headers={"Authorization": f"Bearer {token}"}, content=body)
     assert resp.status_code == 400
     assert resp.json()["error"] == "invalid_request"
+
+
+def test_files_only_token_is_treated_alike_by_mcp_and_learn_sync(client_and_token):
+    tc, _ = client_and_token
+    headers = {"Authorization": "Bearer files-token"}
+    mcp = tc.post(
+        "/mcp",
+        headers={**headers, "Content-Type": "application/json",
+                 "Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+    sync = tc.post("/learn/sync", headers=headers, json={"deck": "ja"})
+    assert (mcp.status_code == 200) == (sync.status_code == 200), (mcp.status_code, sync.status_code)
