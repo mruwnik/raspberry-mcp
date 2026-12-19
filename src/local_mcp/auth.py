@@ -285,21 +285,35 @@ class HtpasswdAuth(OAuthProvider):
         return JSONResponse(
             {
                 **metadata.model_dump(mode="json", exclude_none=True),
+                "token_endpoint_auth_methods_supported": [
+                    *(metadata.token_endpoint_auth_methods_supported or []),
+                    "none",
+                ],
                 "authorization_response_iss_parameter_supported": True,
             },
             headers={"Cache-Control": "public, max-age=3600"},
         )
 
-    async def handle_files_auth(self, request: Request) -> Response:
-        """nginx auth_request target for the files host, hit on every range request.
+    def bearer(self, request: Request, kind: str) -> StoredToken | None:
+        """The request's unexpired bearer token, for routes outside the MCP endpoint.
 
-        Reads the token db directly: load_access_token's cleanup rewrites the db file.
+        Reads the token db directly: load_access_token's cleanup rewrites the db file,
+        and the files host hits this on every range request.
         """
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         stored = self._db.get_token(token) if scheme == "Bearer" else None
-        if stored and stored.expires_at > time.time() and FILES_SCOPE in stored.scopes:
-            return Response(status_code=204)
+        if stored and stored.expires_at > time.time():
+            return stored
         if token:
+            log_auth_failure(kind, request)
+        return None
+
+    async def handle_files_auth(self, request: Request) -> Response:
+        """nginx auth_request target for the files host."""
+        stored = self.bearer(request, "files")
+        if stored and FILES_SCOPE in stored.scopes:
+            return Response(status_code=204)
+        if stored:
             log_auth_failure("files", request)
         return Response(status_code=401)
 
@@ -411,8 +425,12 @@ class HtpasswdAuth(OAuthProvider):
                     error_description="Client limit reached; try again later",
                 )
         client_id = client_info.client_id
-        client_secret = client_info.client_secret or self._generate_token("secret_")
-        auth_method = "client_secret_basic"
+        # Public clients (browser extensions, PKCE only) can't keep a secret.
+        if client_info.token_endpoint_auth_method == "none":
+            client_secret, auth_method = None, "none"
+        else:
+            client_secret = client_info.client_secret or self._generate_token("secret_")
+            auth_method = "client_secret_basic"
 
         client_info.client_id = client_id
         client_info.client_secret = client_secret

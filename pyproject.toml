@@ -10,8 +10,9 @@ dependencies = [
     "httpx",
     "beautifulsoup4",
     "passlib[bcrypt]",
-    "bcrypt<4.1",      # passlib compatibility (4.1 removed __about__)
-    "mcp>=2",          # MCP client for anime-watch
+    "bcrypt<4.1", # passlib compatibility (4.1 removed __about__)
+    "mcp>=2", # MCP client for anime-watch
+    "fsrs>=6",
 ]
 
 [dependency-groups]

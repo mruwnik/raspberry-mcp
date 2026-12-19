@@ -3,6 +3,9 @@
 import base64
 from urllib.parse import quote, unquote
 
+import json
+
+import anyio
 import uvicorn
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
@@ -12,6 +15,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from local_mcp.auth import HtpasswdAuth
+from local_mcp.lib import learn
 from local_mcp.settings import SERVER_HOST, SERVER_PORT, TOKEN_DB_PATH
 from local_mcp.token_db import TokenDB
 from local_mcp.tools import anime_mcp, learn_mcp, music_mcp
@@ -51,11 +55,44 @@ class InjectClientIdMiddleware(BaseHTTPMiddleware):
 
 
 # Create the MCP server with auth always enabled
+auth = HtpasswdAuth(db=TokenDB(TOKEN_DB_PATH))
 mcp = FastMCP(
     name="local-mcp",
     instructions="Local MCP server with music/MPD control, anime download, and spaced-repetition learning tools.",
-    auth=HtpasswdAuth(db=TokenDB(TOKEN_DB_PATH)),
+    auth=auth,
 )
+
+
+def bad_request(description: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": "invalid_request", "error_description": description}, status_code=400
+    )
+
+
+@mcp.custom_route("/learn/sync", methods=["POST"])
+async def learn_sync(request: Request) -> JSONResponse:
+    """Bulk sync for the Language Lens extension; a plain route so it costs no model context."""
+    if not auth.bearer(request, "learn-sync"):
+        return JSONResponse(
+            {"error": "invalid_token"},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        )
+    try:
+        body = json.loads(await request.body())
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return bad_request("Body must be JSON")
+    if not isinstance(body, dict) or not isinstance(body.get("deck"), str):
+        return bad_request("Body must be an object with a deck")
+    cursor, events, device = body.get("cursor", 0), body.get("events", []), body.get("device")
+    if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
+        return bad_request("cursor must be a non-negative integer")
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
+        return bad_request("events must be a list of objects")
+    if device is not None and not isinstance(device, str):
+        return bad_request("device must be a string")
+    result = await anyio.to_thread.run_sync(learn.sync, body["deck"], device, cursor, events)
+    return JSONResponse(result)
 
 # Mount tool subservers
 mcp.mount(anime_mcp)

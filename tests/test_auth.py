@@ -17,6 +17,7 @@ from starlette.testclient import TestClient
 from local_mcp.token_db import Client, PendingAuth, StoredToken, redirect_uri_allowed
 
 CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+CHROME_EXTENSION_REDIRECT = "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/"
 DISALLOWED_REDIRECTS = [
     "https://attacker.example/cb",
     "http://localhost.evil.com/cb",
@@ -42,6 +43,17 @@ DISALLOWED_REDIRECTS = [
     "https://chatgpt.com/connector/oauth/abc123",
     "https://chatgpt.com/connector/oauth/abc?x=1",
     "https://chatgpt.com/aip/g-abc/oauth/callback",
+    "https://abcdefghijklmnopabcdefghijklmno.chromiumapp.org/",
+    "https://abcdefghijklmnopabcdefghijklmnoq.chromiumapp.org/",
+    "https://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP.chromiumapp.org/",
+    "http://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/",
+    "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org:8443/",
+    "https://x@abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/",
+    "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/?x=1",
+    "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/#x",
+    "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/cb",
+    "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org.evil.com/",
+    "https://evil.abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/",
 ]
 ALLOWED_REDIRECTS = [
     "http://localhost:8976/callback",
@@ -51,6 +63,8 @@ ALLOWED_REDIRECTS = [
     CLAUDE_CALLBACK,
     "https://claude.com/api/mcp/auth_callback",
     "https://chatgpt.com/connector_platform_oauth_redirect",
+    CHROME_EXTENSION_REDIRECT,
+    "http://127.0.0.1/mozoauth2/0123456789abcdef",
 ]
 
 
@@ -719,6 +733,47 @@ def test_secretless_stored_client_can_still_refresh(http, auth_instance):
 
     assert response.status_code == 200
     assert response.json()["refresh_token"]
+
+
+def test_public_extension_client_needs_no_secret(http):
+    metadata = http.get("/.well-known/oauth-authorization-server").json()
+    registered = http.post(
+        "/register",
+        json={"redirect_uris": [CHROME_EXTENSION_REDIRECT], "token_endpoint_auth_method": "none"},
+    ).json()
+    client_id = registered["client_id"]
+    authorized = http.get(
+        "/authorize", params=authorize_params(client_id, CHROME_EXTENSION_REDIRECT)
+    )
+    pending = authorized.headers["location"].split("pending=")[1]
+    login = http.post(
+        "/login", data={"username": "testuser", "password": "testpass", "pending": pending}
+    )
+    token = http.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": query(login.headers["location"])["code"][0],
+            "redirect_uri": CHROME_EXTENSION_REDIRECT,
+            "client_id": client_id,
+            "code_verifier": PKCE_VERIFIER,
+        },
+    )
+    refresh = {
+        "grant_type": "refresh_token",
+        "refresh_token": token.json()["refresh_token"],
+        "client_id": client_id,
+    }
+    refreshed = http.post("/token", data=refresh)
+    replayed = http.post("/token", data=refresh)
+
+    assert "none" in metadata["token_endpoint_auth_methods_supported"]
+    assert registered["token_endpoint_auth_method"] == "none"
+    assert "client_secret" not in registered
+    assert token.status_code == 200
+    assert refreshed.status_code == 200
+    assert replayed.status_code == 401
+    assert replayed.json()["error"] == "invalid_grant"
 
 
 def anime_cli_tokens(http):
