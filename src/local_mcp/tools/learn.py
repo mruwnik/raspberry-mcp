@@ -45,7 +45,7 @@ def learn_items(
     Look up items. Work due items back into conversation.
 
     Args:
-        deck: omit to list decks with item and due counts
+        deck: omit to list decks with item, due and new (never reviewed) counts
         view: "due" (capped items needing explicit confirmation first, then least likely to
               be remembered, then new), "recent" (items touched in the source's latest
               session), or "all"

@@ -170,8 +170,8 @@ def test_all_view_and_deck_listing():
     learn.log("es", [{"item": "comer", "event": "good"}], now=T0)
     assert [i["item"] for i in learn.items("ja", view="all")["items"]] == ["a"]
     assert learn.items(now=T0)["decks"] == [
-        {"deck": "es", "items": 1, "due": 0},
-        {"deck": "ja", "items": 1, "due": 0},
+        {"deck": "es", "items": 1, "due": 0, "new": 0},
+        {"deck": "ja", "items": 1, "due": 0, "new": 0},
     ]
 
 
@@ -204,7 +204,7 @@ def test_sync_returns_unrounded_state():
 def test_old_deck_name_is_an_alias():
     learn.log("japanese", [{"item": "a", "event": "good"}], now=T0)
     assert learn.items("japanese", item="a", now=T0)["item"]["item"] == "a"
-    assert learn.items(now=T0)["decks"] == [{"deck": "ja", "items": 1, "due": 0}]
+    assert learn.items(now=T0)["decks"] == [{"deck": "ja", "items": 1, "due": 0, "new": 0}]
 
 
 def test_batch_with_several_events_per_item_folds_them_all():
@@ -271,7 +271,7 @@ def test_v1_database_is_migrated_and_replayed(learn_db):
     assert eat["stability"] == pytest.approx(0.21, abs=0.01)
     assert drink["retired"] and drink["reps"] == 1
     assert see["stability"] is None
-    assert learn.items(now=T0)["decks"] == [{"deck": "ja", "items": 3, "due": 1}]
+    assert learn.items(now=T0)["decks"] == [{"deck": "ja", "items": 3, "due": 0, "new": 1}]
     assert list(learn_db.parent.glob("learn.db.v1-*"))
 
 

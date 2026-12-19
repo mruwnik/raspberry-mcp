@@ -473,7 +473,8 @@ def items(deck: str | None = None, view: View = "due", item: str | None = None,
 def deck_list(conn: sqlite3.Connection, now: datetime) -> list[dict]:
     rows = conn.execute(
         """SELECT deck, COUNT(*) AS items,
-                  SUM(NOT retired AND (due IS NULL OR due <= ?)) AS due
+                  SUM(NOT retired AND due <= ?) AS due,
+                  SUM(NOT retired AND due IS NULL) AS new
            FROM items GROUP BY deck ORDER BY deck""",
         (utc(now),),
     )
