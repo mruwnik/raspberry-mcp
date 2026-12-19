@@ -1,4 +1,7 @@
-"""The FSRS fold. tests/srs_vectors.json is the contract the extension's fold also runs."""
+"""The FSRS fold. tests/srs_vectors.json is the contract the extension's fold also runs.
+
+Vector events are in arrival order; same-instant events must keep it.
+"""
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -18,7 +21,7 @@ D_GOOD = 2.1181
 def days(*events_by_day):
     """Events on consecutive days: days(["good"], ["recognized", "asked"])."""
     return [
-        Event(event, T0 + timedelta(days=d, minutes=m), f"{d}-{m}")
+        Event(event, T0 + timedelta(days=d, minutes=m))
         for d, names in enumerate(events_by_day)
         for m, event in enumerate(names)
     ]
@@ -105,15 +108,18 @@ def test_retire_flag_last_wins(names, retired):
 def test_day_rolls_over_at_4am_in_the_events_own_offset():
     tokyo = timezone(timedelta(hours=9))
     late = datetime(2026, 1, 1, 23, 0, tzinfo=tokyo)
-    events = [Event("good", late, "a"), Event("asked", late + timedelta(hours=4, minutes=30), "b")]
+    events = [Event("good", late), Event("asked", late + timedelta(hours=4, minutes=30))]
     assert srs.local_day(late) == srs.local_day(late + timedelta(hours=4, minutes=59))
     assert srs.local_day(late) != srs.local_day(late + timedelta(hours=5))
     assert fold(events).lapses == 0
 
 
-def test_event_order_is_ts_then_id():
+def test_event_order_is_ts_then_arrival():
     events = days(["good"], ["asked"])
     assert fold(reversed(events)) == fold(events)
+    same = [Event("retire", T0), Event("restore", T0)]
+    assert not fold(same).retired
+    assert fold(reversed(same)).retired
 
 
 def test_retrievability_falls_over_time():
@@ -125,5 +131,5 @@ def test_retrievability_falls_over_time():
 
 @pytest.mark.parametrize("case", json.loads(VECTORS.read_text()), ids=lambda c: c["name"])
 def test_shared_vectors(case):
-    events = [Event(e["event"], datetime.fromisoformat(e["ts"]), e["id"]) for e in case["events"]]
+    events = [Event(e["event"], datetime.fromisoformat(e["ts"])) for e in case["events"]]
     assert srs.state_dict(fold(events)) == pytest.approx(case["expect"])

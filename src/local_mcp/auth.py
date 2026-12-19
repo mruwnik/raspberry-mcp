@@ -294,16 +294,26 @@ class HtpasswdAuth(OAuthProvider):
             headers={"Cache-Control": "public, max-age=3600"},
         )
 
-    async def handle_files_auth(self, request: Request) -> Response:
-        """nginx auth_request target for the files host, hit on every range request.
+    def bearer(self, request: Request, kind: str) -> StoredToken | None:
+        """The request's unexpired bearer token, for routes outside the MCP endpoint.
 
-        Reads the token db directly: load_access_token's cleanup rewrites the db file.
+        Reads the token db directly: load_access_token's cleanup rewrites the db file,
+        and the files host hits this on every range request.
         """
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         stored = self._db.get_token(token) if scheme == "Bearer" else None
-        if stored and stored.expires_at > time.time() and FILES_SCOPE in stored.scopes:
-            return Response(status_code=204)
+        if stored and stored.expires_at > time.time():
+            return stored
         if token:
+            log_auth_failure(kind, request)
+        return None
+
+    async def handle_files_auth(self, request: Request) -> Response:
+        """nginx auth_request target for the files host."""
+        stored = self.bearer(request, "files")
+        if stored and FILES_SCOPE in stored.scopes:
+            return Response(status_code=204)
+        if stored:
             log_auth_failure("files", request)
         return Response(status_code=401)
 

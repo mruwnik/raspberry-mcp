@@ -1,10 +1,11 @@
 """Tests for the spaced-repetition store."""
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from local_mcp.lib import learn
+from local_mcp.lib import learn, srs
 
 T0 = datetime(2026, 11, 5, 12, 0, tzinfo=timezone.utc)
 
@@ -14,117 +15,249 @@ def learn_db(temp_dir, monkeypatch):
     # Env too: other tests purge local_mcp from sys.modules, so the tool may import a fresh copy
     monkeypatch.setenv("LEARN_DB", str(temp_dir / "learn.db"))
     monkeypatch.setattr(learn, "DB_PATH", temp_dir / "learn.db")
+    return temp_dir / "learn.db"
 
 
-def log_one(event, front="食べる", now=T0, **fields):
-    return learn.log("japanese", [{"front": front, "event": event, **fields}], now=now)[0]
+def log(*entries, source="chat", now=T0):
+    return learn.log("ja", list(entries), source=source, now=now)
 
 
-@pytest.mark.parametrize("event, ease, interval, due", [
-    ("used", 2.6, 1, T0 + timedelta(days=1)),
-    ("asked", 2.35, 0, T0),
-    ("misused", 2.3, 0, T0),
-    ("seen", 2.5, 0, T0),
-])
-def test_first_event_schedules_new_item(event, ease, interval, due):
-    item = log_one(event)
-    assert (item["ease"], item["interval_days"], item["due"]) == (
-        pytest.approx(ease), interval, due.isoformat(),
-    )
+def log_one(event=None, item="食べる", now=T0, source="chat", **fields):
+    result = log({"item": item, **({"event": event} if event else {}), **fields}, source=source, now=now)
+    assert not result["rejected"], result["rejected"]
+    return result["items"][0]
 
 
-@pytest.mark.parametrize("event", ["used", "seen"])
-def test_events_before_due_leave_schedule_alone(event):
-    first = log_one("used")
-    later = log_one(event, now=T0 + timedelta(hours=2))
-    assert (later["ease"], later["interval_days"], later["due"]) == (
-        first["ease"], first["interval_days"], first["due"],
-    )
+def get(item="食べる"):
+    return learn.items("ja", item=item, now=T0)["item"]
 
 
-def test_successful_reviews_grow_interval():
-    log_one("used")
-    second = log_one("used", now=T0 + timedelta(days=1))
-    third = log_one("used", now=T0 + timedelta(days=7))
-    assert (second["interval_days"], third["interval_days"]) == (6, pytest.approx(6 * 2.8))
+def test_log_creates_item_with_fields_and_schedules_it():
+    item = log_one("good", reading="たべる", gloss="eat", keys=["eat"], kind="word")
+    assert item["reading"] == "たべる"
+    assert item["keys"] == ["eat"]
+    assert item["stability"] == pytest.approx(2.31, abs=0.01)
+    assert item["due"] == (T0 + timedelta(days=2)).isoformat()
 
 
-def test_lapse_resets_progress_and_makes_item_due_now():
-    log_one("used")
-    log_one("used", now=T0 + timedelta(days=1))
-    lapsed = log_one("misused", now=T0 + timedelta(days=2))
-    assert (lapsed["interval_days"], lapsed["reps"], lapsed["lapses"], lapsed["due"]) == (
-        0, 0, 1, (T0 + timedelta(days=2)).isoformat(),
-    )
+def test_entry_without_event_only_edits_fields():
+    log_one("good")
+    item = log_one(gloss="to eat", note="ichidan")
+    assert (item["gloss"], item["note"], item["reps"]) == ("to eat", "ichidan", 1)
+    assert len(get()["events"]) == 1
 
 
-def test_ease_never_drops_below_floor():
-    items = [log_one("misused") for _ in range(10)]
-    assert items[-1]["ease"] == pytest.approx(1.3)
+def test_explicit_sources_overwrite_fields():
+    log_one(gloss="eat", keys=["eat"])
+    assert log_one(gloss="to eat", keys=["consume"])["keys"] == ["consume"]
+    assert get()["gloss"] == "to eat"
 
 
-def test_log_creates_then_updates_fields():
-    log_one("seen", reading="たべる", back="to eat")
-    item = log_one("asked", note="confused with 飲む")
-    assert (item["reading"], item["back"], item["note"]) == ("たべる", "to eat", "confused with 飲む")
+def test_automatic_source_only_fills_empty_fields_and_unions_keys():
+    log_one(gloss="eat", keys=["eat"])
+    item = log_one("seen", source="lens", gloss="consume", note="from lens", keys=["eats", "eat"])
+    assert (item["gloss"], item["note"]) == ("eat", "from lens")
+    assert item["keys"] == ["eat", "eats"]
 
 
-def test_due_lists_hardest_first_and_skips_future_and_retired():
-    log_one("used", front="easy")
-    log_one("asked", front="hard")
-    log_one("misused", front="harder")
-    log_one("asked", front="retired")
-    learn.edit("japanese", "retired", retired=True)
-    fronts = [i["front"] for i in learn.due("japanese", now=T0 + timedelta(minutes=1))]
-    assert fronts == ["harder", "hard"]
+def test_automatic_reading_conflict_is_rejected_unapplied():
+    log_one(item="方", reading="かた")
+    result = log({"item": "方", "event": "asked", "reading": "ほう", "id": "e1"}, source="lens")
+    assert result["rejected"] == [
+        {"id": "e1", "item": "方", "error": "conflict", "field": "reading", "server": "かた"}
+    ]
+    assert get("方")["events"] == []
 
 
-def test_decks_are_separate():
-    log_one("asked")
-    assert learn.due("physics", now=T0) == []
-    assert learn.get("physics", "食べる") is None
+def test_bare_front_is_ambiguous_once_tagged_items_exist():
+    log_one(item="方#かた")
+    log_one(item="方#ほう")
+    result = log({"item": "方", "event": "good"})
+    assert result["rejected"][0]["error"] == "ambiguous"
+    assert result["rejected"][0]["candidates"] == ["方#かた", "方#ほう"]
+    assert log_one("good", item="方#ほう")["reps"] == 1
 
 
-def test_get_includes_event_history():
-    log_one("seen")
-    log_one("asked", now=T0 + timedelta(minutes=5))
-    events = [e["event"] for e in learn.get("japanese", "食べる")["events"]]
-    assert events == ["seen", "asked"]
+def test_event_ids_are_idempotent():
+    log_one("good", id="e1")
+    log_one("good", id="e1", now=T0 + timedelta(days=3))
+    assert len(get()["events"]) == 1
 
 
-def test_edit_unknown_item_raises():
-    with pytest.raises(KeyError):
-        learn.edit("japanese", "nope", back="x")
+def test_late_event_refolds_the_item():
+    log_one("good", ts=(T0 + timedelta(days=2)).isoformat(), now=T0 + timedelta(days=3))
+    item = log_one("asked", ts=T0.isoformat(), now=T0 + timedelta(days=3))
+    expected = srs.fold([srs.Event("asked", T0), srs.Event("good", T0 + timedelta(days=2))])
+    assert item["stability"] == pytest.approx(round(expected.stability, 2))
+    assert item["lapses"] == expected.lapses
+
+
+def test_future_ts_is_clamped_to_now():
+    log_one("good", ts=(T0 + timedelta(days=5)).isoformat())
+    assert get()["events"][0]["ts"] == T0.isoformat()
+
+
+def test_ts_keeps_its_offset_for_the_day():
+    tokyo = datetime(2026, 11, 5, 2, 0, tzinfo=timezone(timedelta(hours=9)))
+    log_one("good", ts=tokyo.isoformat(), now=T0)
+    assert get()["events"][0]["ts"] == tokyo.isoformat()
+
+
+def test_unknown_event_is_rejected_others_applied():
+    result = log({"item": "a", "event": "seen"}, {"item": "b", "event": "guessed"})
+    assert [i["item"] for i in result["items"]] == ["a"]
+    assert result["rejected"][0]["error"].startswith("unknown event")
+    assert get("b") is None
+
+
+def test_retire_and_restore_are_events():
+    log_one("good")
+    assert log_one("retire")["retired"]
+    assert not log_one("restore")["retired"]
+
+
+def test_due_view_puts_capped_first_then_lowest_retrievability_then_new():
+    later = T0 + timedelta(days=200)
+    log_one("good", item="strong", ts=T0.isoformat(), now=later)
+    log_one("good", item="strong", ts=(T0 + timedelta(days=3)).isoformat(), now=later)
+    log_one("good", item="weak", ts=T0.isoformat(), now=later)
+    for d in range(120):
+        log_one("recognized", item="capped", ts=(T0 + timedelta(days=d)).isoformat(), now=later)
+    log_one(item="new", gloss="never reviewed")
+    log_one("good", item="future", ts=(later - timedelta(hours=1)).isoformat(), now=later)
+    log_one("good", item="retired")
+    log_one("retire", item="retired")
+
+    due = learn.items("ja", view="due", now=later)["items"]
+    assert [i["item"] for i in due] == ["capped", "weak", "strong", "new"]
+    assert due[0]["capped"]
+
+
+def test_due_view_respects_limit():
+    for n in range(3):
+        log_one("good", item=str(n))
+    assert len(learn.items("ja", limit=2, now=T0 + timedelta(days=30))["items"]) == 2
 
 
 @pytest.mark.parametrize("gap, same_session", [
     (timedelta(minutes=29), True),
     (timedelta(minutes=31), False),
 ])
-def test_sessions_split_on_idle_gap(gap, same_session):
-    log_one("seen", front="a")
-    log_one("seen", front="b", now=T0 + gap)
-    fronts = [i["front"] for i in learn.recent("japanese")["items"]]
-    assert fronts == (["a", "b"] if same_session else ["b"])
+def test_recent_sessions_split_on_idle_gap(gap, same_session):
+    log_one("seen", item="a")
+    log_one("seen", item="b", now=T0 + gap)
+    items = learn.items("ja", view="recent", now=T0 + gap)["items"]
+    assert [i["item"] for i in items] == (["a", "b"] if same_session else ["b"])
 
 
-def test_recent_can_fetch_earlier_session():
-    log_one("seen", front="a")
-    log_one("seen", front="b", now=T0 + timedelta(hours=2))
-    earlier = learn.recent("japanese", session=learn.recent("japanese")["session"] - 1)
-    assert [i["front"] for i in earlier["items"]] == ["a"]
+def test_recent_sessions_are_per_source():
+    log_one("seen", item="chat-word")
+    log_one("seen", item="lens-word", source="lens", now=T0 + timedelta(hours=2))
+    assert [i["item"] for i in learn.items("ja", view="recent")["items"]] == ["chat-word"]
+    lens = learn.items("ja", view="recent", source="lens")["items"]
+    assert [i["item"] for i in lens] == ["lens-word"]
 
 
-def test_invalid_event_rejected_before_writing():
-    with pytest.raises(ValueError):
-        learn.log("japanese", [
-            {"front": "a", "event": "seen"},
-            {"front": "b", "event": "guessed"},
-        ], now=T0)
-    assert learn.get("japanese", "a") is None
+def test_item_view_includes_recent_events_and_source():
+    log_one("asked")
+    log_one("good", source="cards", now=T0 + timedelta(days=1))
+    events = get()["events"]
+    assert [(e["event"], e["source"]) for e in events] == [("asked", "chat"), ("good", "cards")]
+
+
+def test_all_view_and_deck_listing():
+    log_one("good", item="a")
+    learn.log("es", [{"item": "comer", "event": "good"}], now=T0)
+    assert [i["item"] for i in learn.items("ja", view="all")["items"]] == ["a"]
+    assert learn.items(now=T0)["decks"] == [
+        {"deck": "es", "items": 1, "due": 0},
+        {"deck": "ja", "items": 1, "due": 0},
+    ]
+
+
+def test_lens_introductions_are_capped_per_day():
+    for n in range(learn.NEW_PER_DAY):
+        log_one("seen", item=f"w{n}", source="lens")
+    log_one("known", item="placement", source="lens")
+    result = log({"item": "w-extra", "event": "seen", "id": "x"}, source="lens")
+    assert result["rejected"] == [{"id": "x", "item": "w-extra", "error": "budget"}]
+    assert log_one("seen", item="chat-extra")["item"] == "chat-extra"
+    next_day = (T0 + timedelta(days=1)).isoformat()
+    assert log_one("seen", item="w-extra", source="lens", ts=next_day, now=T0 + timedelta(days=1))
+
+
+def test_sync_returns_items_changed_since_cursor():
+    first = learn.sync("ja", "laptop", 0, [{"item": "a", "event": "good", "id": "1", "ts": T0.isoformat()}], now=T0)
+    assert [i["item"] for i in first["items"]] == ["a"]
+    log_one("good", item="b")
+    second = learn.sync("ja", "laptop", first["cursor"], [], now=T0)
+    assert [i["item"] for i in second["items"]] == ["b"]
+    assert second["cursor"] > first["cursor"]
+    assert learn.sync("ja", "laptop", second["cursor"], [], now=T0)["items"] == []
+
+
+def test_sync_events_default_to_lens_and_record_device():
+    learn.sync("ja", "laptop", 0, [{"item": "a", "event": "seen", "id": "1", "ts": T0.isoformat()}], now=T0)
+    assert get("a")["events"][0]["source"] == "lens"
+    with learn.connect() as conn:
+        assert conn.execute("SELECT device FROM events").fetchone()[0] == "laptop"
+
+
+def test_sync_requires_event_id_and_ts():
+    result = learn.sync("ja", "laptop", 0, [{"item": "a", "event": "seen"}], now=T0)
+    assert result["rejected"][0]["error"] == "sync events need id and ts"
+
+
+def test_sync_config_reports_budget():
+    log_one("seen", item="a", source="lens")
+    config = learn.sync("ja", "laptop", 0, [], now=T0)["config"]
+    assert config["fsrs"] == srs.CONFIG
+    assert (config["new_per_day"], config["new_today"], config["new_allowed"]) == (5, 1, 4)
+
+
+def test_young_backlog_pauses_introductions():
+    for n in range(learn.YOUNG_LIMIT + 1):
+        log_one("asked", item=f"w{n}", ts=(T0 - timedelta(days=2)).isoformat())
+    assert learn.sync("ja", "laptop", 0, [], now=T0)["config"]["new_allowed"] == 0
+
+
+V1_SCHEMA = """
+CREATE TABLE items (deck TEXT NOT NULL, front TEXT NOT NULL, reading TEXT, back TEXT, note TEXT,
+    ease REAL NOT NULL, interval_days REAL NOT NULL, reps INTEGER NOT NULL, lapses INTEGER NOT NULL,
+    due TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0, last_seen TEXT, PRIMARY KEY (deck, front));
+CREATE TABLE events (id INTEGER PRIMARY KEY, deck TEXT NOT NULL, front TEXT NOT NULL,
+    event TEXT NOT NULL, ts TEXT NOT NULL, session INTEGER NOT NULL);
+"""
+
+
+def test_v1_database_is_migrated_and_replayed(learn_db):
+    conn = sqlite3.connect(learn_db)
+    conn.executescript(V1_SCHEMA)
+    for front, back, retired in [("食べる", "eat", 0), ("飲む", "drink", 1), ("見る", None, 0)]:
+        conn.execute(
+            "INSERT INTO items VALUES ('japanese', ?, 'r', ?, NULL, 2.5, 1, 1, 0, '2026-11-06', ?, NULL)",
+            (front, back, retired),
+        )
+    ts = T0.isoformat()
+    conn.executemany(
+        "INSERT INTO events (deck, front, event, ts, session) VALUES ('japanese', ?, ?, ?, 1)",
+        [("食べる", "used", ts), ("食べる", "asked", ts), ("飲む", "used", ts), ("見る", "seen", ts)],
+    )
+    conn.commit()
+    conn.close()
+
+    eat, drink, see = get("食べる"), get("飲む"), get("見る")
+
+    assert (eat["gloss"], eat["reading"]) == ("eat", "r")
+    assert [e["event"] for e in eat["events"]] == ["used", "asked"]
+    assert eat["stability"] == pytest.approx(0.21, abs=0.01)
+    assert drink["retired"] and drink["reps"] == 1
+    assert see["stability"] is None
+    assert learn.items(now=T0)["decks"] == [{"deck": "ja", "items": 3, "due": 1}]
+    assert list(learn_db.parent.glob("learn.db.v1-*"))
 
 
 def test_learn_log_tool_returns_items():
     from local_mcp.tools.learn import learn_log
-    result = learn_log(deck="japanese", entries=[{"front": "食べる", "event": "asked"}])
-    assert [i["front"] for i in result["items"]] == ["食べる"]
+    result = learn_log(deck="ja", entries=[{"item": "食べる", "event": "asked"}])
+    assert [i["item"] for i in result["items"]] == ["食べる"]

@@ -21,6 +21,7 @@ def client_and_token(temp_dir, monkeypatch):
     monkeypatch.setenv("ANIME_BASE_PATH", str(temp_dir))
     monkeypatch.setenv("LOCAL_MCP_TOKEN_DB", str(temp_dir / ".token_db.json"))
     monkeypatch.setenv("LOCAL_MCP_HTPASSWD", str(temp_dir / ".htpasswd"))
+    monkeypatch.setenv("LEARN_DB", str(temp_dir / "learn.db"))
 
     # Dirs/files the anime tools expect under ANIME_BASE_PATH
     (temp_dir / "stalled").mkdir()
@@ -131,7 +132,7 @@ def test_malformed_token_requests_are_client_errors(client_and_token, path, head
     assert resp.status_code == status
 
 
-@pytest.mark.parametrize("path", ["/token", "/mcp"])
+@pytest.mark.parametrize("path", ["/token", "/mcp", "/learn/sync"])
 def test_cross_origin_preflight_is_answered(client_and_token, path):
     """learn.html runs on media.ahiru.pl and calls both endpoints from a browser."""
     tc, _ = client_and_token
@@ -147,3 +148,38 @@ def test_cross_origin_preflight_is_answered(client_and_token, path):
     assert resp.status_code == 200
     assert resp.headers["access-control-allow-origin"] == "*"
     assert resp.headers["access-control-allow-headers"] == "authorization,content-type"
+
+
+def test_learn_sync_with_bearer(client_and_token):
+    tc, token = client_and_token
+    event = {"item": "食べる", "event": "good", "id": "e1", "ts": "2026-11-05T12:00:00+09:00"}
+    resp = tc.post(
+        "/learn/sync",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"deck": "ja", "device": "laptop", "cursor": 0, "events": [event]},
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [i["item"] for i in body["items"]] == ["食べる"]
+    assert body["cursor"] >= body["items"][0]["seq"]
+    assert body["rejected"] == []
+    assert body["config"]["fsrs"]["algorithm"] == "FSRS-6"
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer nope"}, {"Authorization": "Basic x"}])
+def test_learn_sync_requires_a_valid_bearer(client_and_token, headers):
+    tc, _ = client_and_token
+    resp = tc.post("/learn/sync", headers=headers, json={"deck": "ja"})
+    assert resp.status_code == 401
+
+
+@pytest.mark.parametrize("body", [
+    b"not json", b"[]", b'{"cursor": 0}', b'{"deck": "ja", "cursor": "x"}',
+    b'{"deck": "ja", "events": {}}', b'{"deck": "ja", "device": 3}',
+])
+def test_learn_sync_rejects_malformed_bodies(client_and_token, body):
+    tc, token = client_and_token
+    resp = tc.post("/learn/sync", headers={"Authorization": f"Bearer {token}"}, content=body)
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"

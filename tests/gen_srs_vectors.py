@@ -30,13 +30,14 @@ cases = {
     "seen_only": seq(["seen"], ["seen"]),
     "retire_restore_retire": seq(["good", "retire", "restore", "retire"]),
     "flags_only": seq(["retire"]),
+    "same_instant_keeps_arrival_order": [("good", T0), ("retire", T0), ("restore", T0), ("asked", T0)],
     "rollover_4am_own_offset": at(9, ("good", "2026-01-01T23:00:00"), ("asked", "2026-01-02T03:59:00"), ("asked", "2026-01-02T04:00:00")),
     "mixed_offsets": at(9, ("good", "2026-01-01T10:00:00")) + at(-5, ("recognized", "2026-01-03T22:00:00")) + at(1, ("hard", "2026-01-10T07:00:00")),
     "card_grades": seq(["again"], ["hard"], ["good"], ["easy"], [], [], ["easy"]),
 }
 out = []
 for name, pairs in cases.items():
-    events = [{"event": n, "ts": t.isoformat(), "id": f"{i:04d}"} for i, (n, t) in enumerate(pairs)]
-    state = fold(Event(e["event"], datetime.fromisoformat(e["ts"]), e["id"]) for e in events)
+    events = [{"event": n, "ts": t.isoformat()} for n, t in pairs]
+    state = fold(Event(e["event"], datetime.fromisoformat(e["ts"])) for e in events)
     out.append({"name": name, "events": events, "expect": state_dict(state)})
 json.dump(out, sys.stdout, ensure_ascii=False, indent=1)

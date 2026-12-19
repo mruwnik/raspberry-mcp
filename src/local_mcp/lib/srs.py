@@ -49,7 +49,6 @@ CONFIG = {
 class Event:
     event: str
     ts: datetime
-    id: str = ""
 
 
 @dataclass(frozen=True)
@@ -68,6 +67,11 @@ class State:
         return not self.confirmed and (self.stability or 0) >= WEAK_CAP_DAYS
 
 
+def new_card() -> Card:
+    # Without an explicit id, Card() sleeps 1ms to make a unique timestamp id.
+    return Card(card_id=0)
+
+
 def local_day(ts: datetime) -> str:
     """The learner's day, in the event's own offset."""
     return (ts - ROLLOVER).date().isoformat()
@@ -79,6 +83,7 @@ def review(card: Card, rating: Rating, at: datetime) -> Card:
 
 def reviewed_card(stability: float, difficulty: float, at: datetime) -> Card:
     return Card(
+        card_id=0,
         state=CardState.Review,
         stability=stability,
         difficulty=difficulty,
@@ -89,6 +94,7 @@ def reviewed_card(stability: float, difficulty: float, at: datetime) -> Card:
 
 def as_card(state: State) -> Card:
     return Card(
+        card_id=0,
         state=CardState.Review,
         stability=state.stability,
         difficulty=state.difficulty,
@@ -99,7 +105,7 @@ def as_card(state: State) -> Card:
 
 def weak_pass(card: Card | None, confirmed: bool, at: datetime) -> Card:
     if card is None:
-        start, good = review(Card(), Rating.Again, at), review(Card(), Rating.Good, at)
+        start, good = review(new_card(), Rating.Again, at), review(new_card(), Rating.Good, at)
     else:
         start, good = card, review(card, Rating.Good, at)
     stability = start.stability + ALPHA * (good.stability - start.stability)
@@ -111,12 +117,13 @@ def weak_pass(card: Card | None, confirmed: bool, at: datetime) -> Card:
 
 def lookup(at: datetime) -> Card:
     """A first-ever fail is learning what the word means, not forgetting it."""
-    again, good = review(Card(), Rating.Again, at), review(Card(), Rating.Good, at)
+    again, good = review(new_card(), Rating.Again, at), review(new_card(), Rating.Good, at)
     return reviewed_card(again.stability, good.difficulty, at)
 
 
 def fold(events: Iterable[Event]) -> State:
-    ordered = sorted(events, key=lambda e: (e.ts, e.id))
+    # Stable: same-instant events keep arrival order (one chat turn shares a timestamp).
+    ordered = sorted(events, key=lambda e: e.ts)
     retired = False
     by_day: dict[str, list[Event]] = {}
     for e in ordered:
@@ -141,7 +148,7 @@ def fold(events: Iterable[Event]) -> State:
                 lapses += 1
             confirmed = False
         elif grades:
-            card = review(card or Card(), GRADE[grades[0].event], grades[0].ts)
+            card = review(card or new_card(), GRADE[grades[0].event], grades[0].ts)
             confirmed = True
             reps += 1
         elif weak:

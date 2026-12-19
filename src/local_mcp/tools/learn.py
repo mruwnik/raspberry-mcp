@@ -8,78 +8,54 @@ mcp = FastMCP(name="learn")
 
 
 @mcp.tool()
-def learn_log(deck: str, entries: list[learn.Entry]) -> dict:
+def learn_log(deck: str, entries: list[learn.Entry], source: str = "chat") -> dict:
     """
-    Record what happened to items in conversation. Send one batched call per turn.
+    Record what happened to items, and/or set their fields. Send one batched call per turn.
 
-    Unknown items are created, so this also imports words.
+    Unknown items are created, so this also imports words. An entry with no event only edits.
 
     Args:
-        deck: e.g. "japanese"
-        entries: list of {front, event, reading?, back?, note?}
-            - front: the item itself (word, term, question)
-            - event: "seen" (came up, no reaction; doesn't affect scheduling),
-                     "asked" (user asked what it meant), "used" (user used it correctly),
-                     "misused" (user used it wrongly)
-            - reading/back/note: set or overwrite these fields
+        deck: language code, e.g. "ja"
+        entries: list of {item, event?, reading?, gloss?, note?, keys?, kind?, level?, ts?, id?}
+            - item: the word itself; homographs and grammar take a tag: "方#ほう", "は#particle".
+              A bare item that only exists tagged is rejected with the candidates.
+            - event: "asked" (didn't know it) | "used" (used it correctly) | "misused" |
+                     "seen" (came up, no reaction; no effect) | "recognized" (weak pass) |
+                     "known" (already knows it well) | "again" | "hard" | "good" | "easy" |
+                     "retire" (stop scheduling) | "restore"
+            - keys: English words the item translates, for matching on pages
+            - kind: "word" | "grammar"; level: grammar level
+            - ts: ISO time it happened, if not now
+        source: who is logging; "chat" overwrites fields, "lens" only fills empty ones
 
-    Returns {"items": [...]} with each item's updated state.
+    Returns {"items": [...], "rejected": [{item, error, ...}]}.
     """
-    try:
-        return {"items": learn.log(deck, entries)}
-    except ValueError as e:
-        return {"error": str(e)}
+    return learn.log(deck, entries, source=source)
 
 
 @mcp.tool()
-def learn_due(deck: str, limit: int = 20) -> dict:
-    """
-    Items due for review, hardest (lowest ease) first. Work these back into conversation.
-
-    Returns {"items": [...]}.
-    """
-    return {"items": learn.due(deck, limit)}
-
-
-@mcp.tool()
-def learn_get(deck: str, front: str) -> dict:
-    """
-    Look up one item, with its full event history. Use when unsure whether the user knows it.
-    """
-    return learn.get(deck, front) or {"error": f"No item {front!r} in deck {deck!r}"}
-
-
-@mcp.tool()
-def learn_edit(
-    deck: str,
-    front: str,
-    reading: str | None = None,
-    back: str | None = None,
-    note: str | None = None,
-    retired: bool | None = None,
+def learn_items(
+    deck: str | None = None,
+    view: learn.View = "due",
+    item: str | None = None,
+    limit: int = 20,
+    source: str = "chat",
 ) -> dict:
     """
-    Fix an item's fields, or set retired=true to stop scheduling it ("easy, stop showing me").
-
-    Only the fields passed are changed.
-    """
-    fields = {"reading": reading, "back": back, "note": note, "retired": retired}
-    try:
-        return learn.edit(deck, front, **{k: v for k, v in fields.items() if v is not None})
-    except KeyError as e:
-        return {"error": str(e)}
-
-
-@mcp.tool()
-def learn_recent(deck: str, session: int | None = None) -> dict:
-    """
-    Items touched in a session, in order, with that session's events.
-
-    Sessions are assigned automatically: a new one starts after 30 minutes of no events.
+    Look up items. Work due items back into conversation.
 
     Args:
-        session: session number; defaults to the deck's latest
+        deck: omit to list decks with item and due counts
+        view: "due" (capped items needing explicit confirmation first, then least likely to
+              be remembered, then new), "recent" (items touched in the source's latest
+              session), or "all"
+        item: return just this item with its recent events
+        source: whose session "recent" shows
 
-    Returns {"session": n, "items": [...]}.
+    Returns {"items": [...]}, {"item": {...}}, {"decks": [...]}, or for recent
+    {"session": n, "items": [...]}.
     """
-    return learn.recent(deck, session)
+    try:
+        return learn.items(deck, view=view, item=item, limit=limit, source=source)
+    except ValueError as e:
+        return {"error": str(e)}
