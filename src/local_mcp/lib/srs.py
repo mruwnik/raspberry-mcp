@@ -13,7 +13,7 @@ from fsrs import Card, Rating, Scheduler, State as CardState
 # Weak passes: a word seen in an English sentence that gives its meaning away is weak
 # evidence, so it moves stability only part way and can't mature an item on its own.
 ALPHA = 0.15
-WEAK_CAP_DAYS = 30.0
+WEAK_CAP_DAYS = 14.0
 ROLLOVER = timedelta(hours=4)
 
 # One verdict per day, so minute-scale learning steps and fuzz would only desync clients.
