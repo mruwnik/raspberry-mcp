@@ -285,6 +285,10 @@ class HtpasswdAuth(OAuthProvider):
         return JSONResponse(
             {
                 **metadata.model_dump(mode="json", exclude_none=True),
+                "token_endpoint_auth_methods_supported": [
+                    *(metadata.token_endpoint_auth_methods_supported or []),
+                    "none",
+                ],
                 "authorization_response_iss_parameter_supported": True,
             },
             headers={"Cache-Control": "public, max-age=3600"},
@@ -411,8 +415,12 @@ class HtpasswdAuth(OAuthProvider):
                     error_description="Client limit reached; try again later",
                 )
         client_id = client_info.client_id
-        client_secret = client_info.client_secret or self._generate_token("secret_")
-        auth_method = "client_secret_basic"
+        # Public clients (browser extensions, PKCE only) can't keep a secret.
+        if client_info.token_endpoint_auth_method == "none":
+            client_secret, auth_method = None, "none"
+        else:
+            client_secret = client_info.client_secret or self._generate_token("secret_")
+            auth_method = "client_secret_basic"
 
         client_info.client_id = client_id
         client_info.client_secret = client_secret

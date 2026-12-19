@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,6 +20,8 @@ ALLOWED_REDIRECT_URIS = {
     "https://claude.com/api/mcp/auth_callback",
     "https://chatgpt.com/connector_platform_oauth_redirect",
 }
+# chrome.identity.launchWebAuthFlow only intercepts this origin; the host is the extension id.
+CHROME_EXTENSION_REDIRECT = re.compile(r"https://[a-p]{32}\.chromiumapp\.org/")
 
 
 def is_loopback(parts: SplitResult) -> bool:
@@ -30,7 +33,12 @@ def is_loopback(parts: SplitResult) -> bool:
 
 
 def redirect_uri_allowed(uri: str | AnyUrl) -> bool:
-    return str(uri) in ALLOWED_REDIRECT_URIS or is_loopback(urlsplit(str(uri)))
+    uri = str(uri)
+    return (
+        uri in ALLOWED_REDIRECT_URIS
+        or CHROME_EXTENSION_REDIRECT.fullmatch(uri) is not None
+        or is_loopback(urlsplit(uri))
+    )
 
 
 def redirect_uri_matches(registered: str | AnyUrl, presented: str | AnyUrl) -> bool:
