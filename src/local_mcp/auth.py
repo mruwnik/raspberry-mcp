@@ -443,6 +443,7 @@ class HtpasswdAuth(OAuthProvider):
                 client_secret=client_secret,
                 redirect_uris=client_info.redirect_uris,
                 client_name=client_info.client_name,
+                scope=client_info.scope,
                 client_id_issued_at=client_info.client_id_issued_at,
                 token_endpoint_auth_method=auth_method,
             ),

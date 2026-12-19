@@ -678,6 +678,22 @@ def test_authorize_error_redirect_carries_iss(http, overrides, error):
     )
 
 
+@pytest.mark.parametrize(
+    "registered, requested",
+    [("read write", "read write"), ("read write", "read"), ("read write", ""), (None, "")],
+)
+def test_authorize_accepts_registered_scopes(http, registered, requested):
+    client_id = http.post(
+        "/register",
+        json={"redirect_uris": [CLAUDE_CALLBACK], **({"scope": registered} if registered else {})},
+    ).json()["client_id"]
+    params = {**authorize_params(client_id, CLAUDE_CALLBACK), "scope": requested}
+
+    response = http.get("/authorize", params=params)
+
+    assert "pending=" in response.headers["location"]
+
+
 def test_authorize_success_hands_off_to_login_without_iss(http):
     response = http.get(
         "/authorize", params=authorize_params("anime-watch-cli", "http://localhost:8976/callback")
