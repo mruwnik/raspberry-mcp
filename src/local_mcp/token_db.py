@@ -67,6 +67,10 @@ class Client(OAuthClientInformationFull):
             self.token_endpoint_auth_method = "none"
         return self
 
+    def validate_scope(self, requested_scope: str | None) -> list[str] | None:
+        # The SDK splits on single spaces, so "scope=" would request the scope "".
+        return super().validate_scope(" ".join((requested_scope or "").split()) or None)
+
     def registered_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         if redirect_uri is None:
             return super().validate_redirect_uri(None)
