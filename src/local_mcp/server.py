@@ -119,7 +119,9 @@ def main() -> None:
         middleware=custom_middleware,
         stateless_http=True,
     )
-    uvicorn.run(http_app, host=SERVER_HOST, port=SERVER_PORT)
+    # Open SSE streams never close by themselves; without a cap uvicorn waits
+    # until systemd's TimeoutStopSec (15s) SIGKILLs it.
+    uvicorn.run(http_app, host=SERVER_HOST, port=SERVER_PORT, timeout_graceful_shutdown=5)
 
 
 if __name__ == "__main__":
