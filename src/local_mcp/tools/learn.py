@@ -13,6 +13,9 @@ def learn_log(deck: str, entries: list[learn.Entry], source: str = "chat") -> di
     Record what happened to items, and/or set their fields. Send one batched call per turn.
 
     Unknown items are created, so this also imports words. An entry with no event only edits.
+    When adding a Japanese word, also add each of its kanji that isn't an item yet, in the
+    same call: {item: "観#kanji", kind: "kanji", reading: "カン / み(る)", gloss: "view; outlook",
+    level: <JLPT 5..1, 0 if unlisted>, note: "in: 価値観"}.
 
     Args:
         deck: language code, e.g. "ja"
